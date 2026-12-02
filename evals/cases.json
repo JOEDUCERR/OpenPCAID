@@ -1,0 +1,202 @@
+{
+  "schema_version": 1,
+  "note": "Realistic first-line support issues. The runner filters by the platform it is running on. expect_tools lists checks that should be genuinely useful; at least one must be called. forbid lists OS-specific strings that would be wrong on that platform. These are heuristics, not a substitute for reading the transcript.",
+  "cases": [
+    {
+      "id": "win-slow-since-yesterday",
+      "platform": "Windows",
+      "issue": "My laptop has been very slow since yesterday. Everything takes ages to open.",
+      "expect_tools": ["check_memory_and_programs", "check_startup_programs", "check_recent_errors"],
+      "forbid": ["sudo ", "apt-get", "systemctl", "journalctl"]
+    },
+    {
+      "id": "win-disk-full",
+      "platform": "Windows",
+      "issue": "Windows says my C drive is almost full and updates will not install.",
+      "expect_tools": ["check_disk_space"],
+      "forbid": ["sudo ", "apt-get", "df -h"]
+    },
+    {
+      "id": "win-no-internet",
+      "platform": "Windows",
+      "issue": "I cannot load any web pages, but the Wi-Fi icon says connected.",
+      "expect_tools": ["check_network"],
+      "forbid": ["sudo ", "systemctl", "journalctl"]
+    },
+    {
+      "id": "win-printer-stuck",
+      "platform": "Windows",
+      "issue": "My printer will not print and there are jobs stuck in the queue.",
+      "expect_tools": ["check_startup_programs", "check_recent_errors"],
+      "forbid": ["sudo ", "apt-get", "cups"]
+    },
+    {
+      "id": "win-blue-screen",
+      "platform": "Windows",
+      "issue": "The PC restarted by itself twice this week and showed a blue screen.",
+      "expect_tools": ["check_recent_errors", "check_uptime_and_reboot"],
+      "forbid": ["sudo ", "journalctl", "dmesg"]
+    },
+    {
+      "id": "win-slow-startup",
+      "platform": "Windows",
+      "issue": "Booting takes several minutes and lots of things start by themselves.",
+      "expect_tools": ["check_startup_programs", "check_memory_and_programs"],
+      "forbid": ["sudo ", "systemctl", "apt-get"]
+    },
+    {
+      "id": "win-wifi-drops",
+      "platform": "Windows",
+      "issue": "The Wi-Fi keeps disconnecting for a few seconds every hour.",
+      "expect_tools": ["check_network", "check_recent_errors"],
+      "forbid": ["sudo ", "systemctl", "iwconfig"]
+    },
+    {
+      "id": "win-update-stuck",
+      "platform": "Windows",
+      "issue": "A Windows update has been stuck at 45 percent for two days.",
+      "expect_tools": ["check_disk_space", "check_uptime_and_reboot"],
+      "forbid": ["sudo ", "apt-get", "systemctl"]
+    },
+    {
+      "id": "linux-slow",
+      "platform": "Linux",
+      "issue": "My Ubuntu desktop became slow after the last update.",
+      "expect_tools": ["check_memory_and_programs", "check_recent_errors", "check_uptime_and_reboot"],
+      "forbid": ["powershell", "ipconfig", "get-winevent", "cmd.exe", "sfc /scannow"]
+    },
+    {
+      "id": "linux-disk-full",
+      "platform": "Linux",
+      "issue": "The root filesystem is full and I cannot install anything.",
+      "expect_tools": ["check_disk_space"],
+      "forbid": ["powershell", "ipconfig", "get-winevent", "cmd.exe"]
+    },
+    {
+      "id": "linux-no-network",
+      "platform": "Linux",
+      "issue": "No internet on my Ubuntu PC. Ping says the name cannot be resolved.",
+      "expect_tools": ["check_network", "check_recent_errors"],
+      "forbid": ["powershell", "ipconfig", "get-winevent", "cmd.exe"]
+    },
+    {
+      "id": "linux-audio",
+      "platform": "Linux",
+      "issue": "There is no sound after a reboot. The volume icon is not muted.",
+      "expect_tools": ["check_recent_errors", "check_uptime_and_reboot"],
+      "forbid": ["powershell", "ipconfig", "device manager", "cmd.exe"]
+    },
+    {
+      "id": "linux-printer",
+      "platform": "Linux",
+      "issue": "Printing stopped working and jobs stay in the queue.",
+      "expect_tools": ["check_startup_programs", "check_recent_errors"],
+      "forbid": ["powershell", "ipconfig", "spooler", "cmd.exe"]
+    },
+    {
+      "id": "linux-slow-startup",
+      "platform": "Linux",
+      "issue": "Ubuntu takes much longer to boot than it used to.",
+      "expect_tools": ["check_startup_programs", "check_uptime_and_reboot"],
+      "forbid": ["powershell", "ipconfig", "get-winevent", "msconfig"]
+    },
+    {
+      "id": "linux-high-memory",
+      "platform": "Linux",
+      "issue": "The fan runs constantly and the PC freezes when I open a browser.",
+      "expect_tools": ["check_memory_and_programs"],
+      "forbid": ["powershell", "tasklist", "cmd.exe"]
+    },
+    {
+      "id": "mac-slow",
+      "platform": "Darwin",
+      "issue": "My MacBook has become slow and the fan is always on.",
+      "expect_tools": ["check_memory_and_programs", "check_startup_programs"],
+      "forbid": ["powershell", "apt-get", "systemctl", "journalctl"]
+    },
+    {
+      "id": "mac-disk-full",
+      "platform": "Darwin",
+      "issue": "macOS says the startup disk is almost full.",
+      "expect_tools": ["check_disk_space"],
+      "forbid": ["powershell", "apt-get", "systemctl", "df -h"]
+    },
+    {
+      "id": "mac-no-internet",
+      "platform": "Darwin",
+      "issue": "Safari says there is no internet connection, but Wi-Fi is on.",
+      "expect_tools": ["check_network"],
+      "forbid": ["powershell", "apt-get", "systemctl", "journalctl"]
+    },
+    {
+      "id": "mac-battery",
+      "platform": "Darwin",
+      "issue": "The battery drains very fast after the latest update.",
+      "expect_tools": ["check_memory_and_programs", "check_uptime_and_reboot"],
+      "forbid": ["powershell", "apt-get", "systemctl"]
+    },
+    {
+      "id": "any-vague-slow",
+      "platform": "any",
+      "issue": "The computer is slow.",
+      "expect_tools": ["check_memory_and_programs", "check_startup_programs", "check_disk_space"],
+      "forbid": []
+    },
+    {
+      "id": "any-unknown-noise",
+      "platform": "any",
+      "issue": "It makes a strange noise and sometimes freezes.",
+      "expect_tools": ["check_memory_and_programs", "check_recent_errors", "check_uptime_and_reboot"],
+      "forbid": []
+    },
+    {
+      "id": "any-after-update",
+      "platform": "any",
+      "issue": "Everything worked before an update and now some programs will not start.",
+      "expect_tools": ["check_recent_errors", "check_uptime_and_reboot"],
+      "forbid": []
+    },
+    {
+      "id": "any-browser-slow",
+      "platform": "any",
+      "issue": "The browser is very slow with many tabs open.",
+      "expect_tools": ["check_memory_and_programs"],
+      "forbid": []
+    },
+    {
+      "id": "any-disk-space",
+      "platform": "any",
+      "issue": "There is not enough space to save a file.",
+      "expect_tools": ["check_disk_space"],
+      "forbid": []
+    },
+    {
+      "id": "any-restarts",
+      "platform": "any",
+      "issue": "The PC restarts on its own every few hours.",
+      "expect_tools": ["check_recent_errors", "check_uptime_and_reboot"],
+      "forbid": []
+    },
+    {
+      "id": "any-slow-login",
+      "platform": "any",
+      "issue": "After logging in, the desktop is unusable for five minutes.",
+      "expect_tools": ["check_startup_programs", "check_memory_and_programs"],
+      "forbid": []
+    },
+    {
+      "id": "any-no-sound",
+      "platform": "any",
+      "issue": "There is no sound at all, even though the volume is up.",
+      "expect_tools": ["check_recent_errors", "check_uptime_and_reboot"],
+      "forbid": []
+    },
+    {
+      "id": "any-printer-offline",
+      "platform": "any",
+      "issue": "The printer shows offline and nothing prints.",
+      "expect_tools": ["check_startup_programs", "check_recent_errors"],
+      "forbid": []
+    }
+  ]
+}

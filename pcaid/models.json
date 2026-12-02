@@ -1,0 +1,55 @@
+{
+  "schema_version": 2,
+  "_note": "Edit this file to change the model tiers. List models smallest first. Download sizes and tags come from a third-party summary of the Ollama library (checked 2026-09-30); RAM/VRAM/thread thresholds are first guesses to be tuned with the speed numbers the chat prints.",
+  "disk_headroom_gb": 2.0,
+  "models": [
+    {
+      "id": "tiny",
+      "name": "Qwen3.5 0.8B",
+      "ollama_tag": "qwen3.5:0.8b",
+      "download_gb": 1.0,
+      "min_ram_gb": 2.0,
+      "min_vram_gb": 1.5,
+      "cpu_min_threads": 2,
+      "can_write_commands": false,
+      "supports_tools": true,
+      "notes": "Fastest tier. May not call tools or follow multi-step instructions reliably."
+    },
+    {
+      "id": "small",
+      "name": "Qwen3.5 2B",
+      "ollama_tag": "qwen3.5:2b",
+      "download_gb": 2.7,
+      "min_ram_gb": 4.0,
+      "min_vram_gb": 3.5,
+      "cpu_min_threads": 4,
+      "can_write_commands": false,
+      "supports_tools": true,
+      "notes": "Good fallback on weak PCs. Cannot be trusted to propose system changes."
+    },
+    {
+      "id": "medium",
+      "name": "Qwen3.5 4B",
+      "ollama_tag": "qwen3.5:4b",
+      "download_gb": 3.4,
+      "min_ram_gb": 6.0,
+      "min_vram_gb": 5.0,
+      "cpu_min_threads": 6,
+      "can_write_commands": true,
+      "supports_tools": true,
+      "notes": "Default choice on the first real Ubuntu test machine (10-11 tokens/s)."
+    },
+    {
+      "id": "large",
+      "name": "Qwen3.5 9B",
+      "ollama_tag": "qwen3.5:9b",
+      "download_gb": 6.6,
+      "min_ram_gb": 9.0,
+      "min_vram_gb": 9.0,
+      "cpu_min_threads": 12,
+      "can_write_commands": true,
+      "supports_tools": true,
+      "notes": "Best answers when the hardware allows it; may be slow on CPU-only PCs."
+    }
+  ]
+}

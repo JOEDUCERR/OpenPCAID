@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pcaid"
+version = "0.4.0"
+description = "Local, private PC troubleshooting with a small local AI model"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "Proprietary (prototype)"}
+authors = [{name = "pcaid project"}]
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Systems Administration",
+]
+
+[project.scripts]
+pcaid = "pcaid.chat:main"
+
+[tool.setuptools]
+packages = ["pcaid"]
+
+[tool.setuptools.package-data]
+pcaid = ["models.json"]
