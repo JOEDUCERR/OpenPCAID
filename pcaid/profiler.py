@@ -58,6 +58,9 @@ def run(cmd: list, timeout: int = 15) -> Optional[str]:
             errors="replace",
             timeout=timeout,
             check=False,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            close_fds=True,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -134,11 +137,13 @@ def _gpu_entry(
     vram_gb: Optional[float] = None,
     unified_memory: bool = False,
     driver: Optional[str] = None,
+    vram_free_gb: Optional[float] = None,
 ) -> dict:
     return {
         "name": name,
         "vendor": _vendor(name),
         "vram_gb": vram_gb,
+        "vram_free_gb": vram_free_gb,
         "unified_memory": unified_memory,  # True on Apple Silicon: GPU shares system RAM
         "driver": driver,
     }
@@ -271,30 +276,120 @@ def _macos_available_memory() -> Optional[int]:
     return pages * int(page.group(1))
 
 
+def _linux_cgroup_memory() -> Optional[tuple]:
+    """Return (limit, current usage) in bytes for cgroup v2 or v1, if limited.
+
+    A container or a systemd slice may cap memory well below MemTotal. In that
+    case MemAvailable alone would overstate what the model can use.
+    """
+    pairs = (
+        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+        ("/sys/fs/cgroup/memory/memory.limit_in_bytes",
+         "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+    )
+    for limit_path, usage_path in pairs:
+        raw = (read_file(limit_path) or "").strip()
+        if not raw or raw == "max":
+            continue
+        try:
+            limit = int(raw)
+        except ValueError:
+            continue
+        # cgroup v1 represents "unlimited" as a huge number.
+        if limit <= 0 or limit >= (1 << 60):
+            continue
+        usage = _to_int((read_file(usage_path) or "").strip()) or 0
+        return limit, usage
+    return None
+
+
+def _windows_memory_status() -> tuple:
+    """Use GlobalMemoryStatusEx for total and *available* physical memory.
+
+    Win32_OperatingSystem's FreePhysicalMemory excludes standby/cached pages,
+    which Windows can hand back immediately, so it understates what a model can
+    use. GlobalMemoryStatusEx.ullAvailPhys is the better number.
+    """
+    try:
+        import ctypes
+
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        status = MEMORYSTATUSEX()
+        status.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return None, None
+        return int(status.ullTotalPhys), int(status.ullAvailPhys)
+    except (AttributeError, OSError, ValueError):
+        return None, None
+
+
+def _macos_memory_pressure() -> Optional[str]:
+    """Return macOS's own memory-pressure signal, when it is available."""
+    out = run(["memory_pressure"], timeout=10)
+    if not out:
+        return None
+    match = re.search(r"System-wide memory free percentage:\s*(\d+)%", out)
+    if not match:
+        return None
+    free = int(match.group(1))
+    if free >= 30:
+        return "normal"
+    if free >= 10:
+        return "warning"
+    return "critical"
+
+
 def probe_memory() -> dict:
     system = platform.system()
     total: Optional[int] = None      # bytes
     available: Optional[int] = None  # bytes
+    note = ""
 
     if system == "Windows":
-        win_os = _windows_cim().get("os") or {}
-        total = _kb_to_bytes(win_os.get("TotalVisibleMemorySize"))
-        available = _kb_to_bytes(win_os.get("FreePhysicalMemory"))
+        total, available = _windows_memory_status()
+        if total is None or available is None:
+            win_os = _windows_cim().get("os") or {}
+            total = total or _kb_to_bytes(win_os.get("TotalVisibleMemorySize"))
+            available = available or _kb_to_bytes(win_os.get("FreePhysicalMemory"))
     elif system == "Darwin":
         total = _to_int(run(["sysctl", "-n", "hw.memsize"]))
         available = _macos_available_memory()
+        pressure = _macos_memory_pressure()
+        if pressure:
+            note = f"macOS memory pressure: {pressure}."
     elif system == "Linux":
         meminfo = read_file("/proc/meminfo") or ""
         total = _meminfo_bytes(meminfo, "MemTotal")
         available = _meminfo_bytes(meminfo, "MemAvailable")
-    return {"total_gb": _gb(total), "available_gb": _gb(available)}
+        cgroup = _linux_cgroup_memory()
+        if cgroup:
+            limit, usage = cgroup
+            cgroup_available = max(0, limit - usage)
+            if available is None or cgroup_available < available:
+                available = cgroup_available
+                note = (f"Limited by the container/cgroup memory cap of "
+                        f"{_gb(limit)} GB.")
+    return {"total_gb": _gb(total), "available_gb": _gb(available),
+            "available_note": note or None}
 
 
 def _nvidia_smi_gpus() -> list:
     """Accurate NVIDIA info on any OS, if the NVIDIA driver is installed."""
     out = run([
         "nvidia-smi",
-        "--query-gpu=name,memory.total,driver_version",
+        "--query-gpu=name,memory.total,memory.free,driver_version",
         "--format=csv,noheader,nounits",
     ])
     if not out:
@@ -302,11 +397,17 @@ def _nvidia_smi_gpus() -> list:
     gpus = []
     for line in out.splitlines():
         parts = [part.strip() for part in line.split(",")]
-        if len(parts) != 3:
+        if len(parts) != 4:
             continue
-        name, memory_mib, driver = parts
+        name, memory_mib, free_mib, driver = parts
         mib = _to_int(memory_mib)
-        gpus.append(_gpu_entry(name, vram_gb=round(mib / 1024, 1) if mib else None, driver=driver))
+        free = _to_int(free_mib)
+        gpus.append(_gpu_entry(
+            name,
+            vram_gb=round(mib / 1024, 1) if mib else None,
+            vram_free_gb=round(free / 1024, 1) if free is not None else None,
+            driver=driver,
+        ))
     return gpus
 
 
@@ -472,6 +573,8 @@ def _describe_gpu(gpu: dict) -> str:
         memory = "unified memory"
     elif gpu.get("vram_gb") is not None:
         memory = f"{gpu['vram_gb']} GB VRAM"
+        if gpu.get("vram_free_gb") is not None:
+            memory += f", {gpu['vram_free_gb']} GB free"
     else:
         memory = "VRAM unknown"
     return f"{_v(gpu.get('name'))} ({memory})"
@@ -503,11 +606,15 @@ def summarize(profile: dict) -> str:
         os_line += f", build {os_info['build']}"
     os_line += ")"
 
+    memory_line = (f"RAM: {_v(mem.get('total_gb'))} GB total, "
+                   f"{_v(mem.get('available_gb'))} GB available")
+    if mem.get("available_note"):
+        memory_line += f" ({mem['available_note']})"
     lines = [
         os_line,
         f"CPU: {_v(cpu.get('model'))} ({_v(cpu.get('physical_cores'))} cores / "
         f"{_v(cpu.get('logical_cores'))} threads)",
-        f"RAM: {_v(mem.get('total_gb'))} GB total, {_v(mem.get('available_gb'))} GB available",
+        memory_line,
         "GPU: " + ("; ".join(_describe_gpu(g) for g in gpus) if gpus else "none detected"),
         f"Disk: system drive {_v(sys_drive.get('free_gb'))} GB free of "
         f"{_v(sys_drive.get('total_gb'))} GB; temp location {_v(temp.get('free_gb'))} GB free",

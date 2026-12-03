@@ -7,8 +7,10 @@ Run from the project root:
     python -m unittest discover -s tests -v
 """
 import unittest
+from unittest import mock
 
-from pcaid.profiler import (_linux_physical_cores, _parse_size_gb, _vendor,
+from pcaid.profiler import (_linux_cgroup_memory, _linux_physical_cores,
+                            _nvidia_smi_gpus, _parse_size_gb, _vendor,
                             summarize)
 
 
@@ -40,12 +42,18 @@ class SummaryTests(unittest.TestCase):
 
     def test_gpu_memory_is_described(self):
         profile = {"gpus": [
-            {"name": "NVIDIA Test", "vendor": "NVIDIA", "vram_gb": 8.0, "unified_memory": False},
+            {"name": "NVIDIA Test", "vendor": "NVIDIA", "vram_gb": 8.0,
+             "vram_free_gb": 6.0, "unified_memory": False},
             {"name": "Apple M2", "vendor": "Apple", "vram_gb": None, "unified_memory": True},
         ]}
         text = summarize(profile)
-        self.assertIn("NVIDIA Test (8.0 GB VRAM)", text)
+        self.assertIn("NVIDIA Test (8.0 GB VRAM, 6.0 GB free)", text)
         self.assertIn("Apple M2 (unified memory)", text)
+
+    def test_memory_limit_note_is_shown(self):
+        profile = {"memory": {"total_gb": 16.0, "available_gb": 4.0,
+                              "available_note": "Limited by the container/cgroup cap."}}
+        self.assertIn("cgroup", summarize(profile))
 
 
 class HelperTests(unittest.TestCase):
@@ -65,6 +73,26 @@ class HelperTests(unittest.TestCase):
         cpuinfo = "physical id : 0\ncpu cores : 4\nphysical id : 1\ncpu cores : 4\n"
         self.assertEqual(_linux_physical_cores(cpuinfo), 8)
         self.assertIsNone(_linux_physical_cores("model name : ARM\n"))
+
+    def test_cgroup_limit_is_read(self):
+        files = {
+            "/sys/fs/cgroup/memory.max": "8589934592\n",
+            "/sys/fs/cgroup/memory.current": str(2 * 1024 ** 3),
+        }
+        with mock.patch("pcaid.profiler.read_file", side_effect=files.get):
+            self.assertEqual(_linux_cgroup_memory(), (8589934592, 2 * 1024 ** 3))
+
+    def test_unlimited_cgroup_is_ignored(self):
+        with mock.patch("pcaid.profiler.read_file", return_value="max"):
+            self.assertIsNone(_linux_cgroup_memory())
+
+    def test_nvidia_reports_free_vram(self):
+        output = "NVIDIA Test, 8192, 4096, 550.1\n"
+        with mock.patch("pcaid.profiler.run", return_value=output):
+            gpus = _nvidia_smi_gpus()
+        self.assertEqual(gpus[0]["vram_gb"], 8.0)
+        self.assertEqual(gpus[0]["vram_free_gb"], 4.0)
+        self.assertEqual(gpus[0]["driver"], "550.1")
 
 
 if __name__ == "__main__":

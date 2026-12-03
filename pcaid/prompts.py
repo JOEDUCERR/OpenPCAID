@@ -110,17 +110,17 @@ def build_system_prompt(
     os_name: Optional[str],
     os_family: Optional[str],
     variant: str = "tools",
-    can_write_commands: bool = False,
+    allow_changes: bool = False,
     max_tool_calls: int = 6,
 ) -> str:
     """Rules plus the PC facts. This part is fixed for the whole session."""
     if variant == "small":
-        change_rules = _SMALL_CHANGE_ALLOWED if can_write_commands else _SMALL_CHANGE_READONLY
+        change_rules = _SMALL_CHANGE_ALLOWED if allow_changes else _SMALL_CHANGE_READONLY
         rules = _SMALL_RULES.format(max_tools=max_tool_calls, change_rules=change_rules)
     elif variant == "plain":
         rules = _PLAIN_RULES
     else:
-        change_rules = _CHANGE_RULES_ALLOWED if can_write_commands else _CHANGE_RULES_READONLY
+        change_rules = _CHANGE_RULES_ALLOWED if allow_changes else _CHANGE_RULES_READONLY
         rules = _TOOLS_RULES.format(max_tools=max_tool_calls, change_rules=change_rules)
 
     return (

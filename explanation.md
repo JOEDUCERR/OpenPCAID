@@ -23,28 +23,31 @@ python3 -m pcaid "my laptop has been slow since yesterday"
 The program then:
 
 1. looks at the PC's hardware and software,
-2. chooses a small AI model that fits that hardware,
-3. downloads the model if it is missing,
+2. estimates the memory each model tier needs and chooses one that fits,
+3. downloads the model if it is missing (it is then cached),
 4. loads it into memory,
 5. lets the model run a fixed set of **read-only checks** on the PC,
 6. asks the model to explain what it found and suggest a fix,
 7. asks **you** to approve any change before it is made,
-8. unloads the model and deletes the downloaded files when you exit.
+8. leaves the cached model on disk, and leaves it loaded unless you ask for
+   `--unload`.
 
 Everything the model sees stays on the PC. The model runs on the PC through
 [Ollama](https://ollama.com), a local program that runs AI models. `pcaid` is
 the assistant around it: it gathers evidence, gives the model safe tools,
-enforces permissions, manages the model's memory, and cleans up afterwards.
+enforces permissions, manages the model's memory, and records what happened.
 
 The model never gets a shell. It cannot type a command and run it. It can only
 call named tools whose arguments are checked first. Read-only tools run
-automatically. Anything that changes the PC needs an explicit `y` from the user.
+automatically. Anything that changes the PC needs `--allow-changes` and an
+explicit `y` from the user. pcaid never elevates itself.
 
-> **Real-world check:** on 2026-12-03 the owner ran the program on a Linux
-> desktop. It pulled a mid-sized model, used the read-only checks to find that a
-> model process was using memory, and reported that as a likely cause of the
-> slowdown. Pressing Ctrl+C at the prompt unloaded the model and removed it from
-> disk, as designed. Windows and macOS have not yet been run on real hardware.
+> **Real-world check:** on 2026-12-03 the owner ran an earlier prototype on a
+> Linux desktop. It pulled a mid-sized model, used the read-only checks to find
+> that a model process was using memory, and reported that as a likely cause of
+> the slowdown. That prototype unloaded and deleted the model on exit; the
+> current Phase 1 build deliberately keeps the cached model. Windows, macOS,
+> NVIDIA, AMD/Intel and Python 3.12/3.13/3.15 validation has **not** been run.
 
 ---
 
@@ -81,7 +84,7 @@ profile the PC  ->  choose a model  ->  download it if missing  ->  load it
    answer streamed to the terminal
         |
         v
-   exit -> unload model -> delete it if this run downloaded it -> clear marker
+   exit -> remove session record -> keep model on disk -> optional --unload
 ```
 
 ---
@@ -118,17 +121,15 @@ Section 8 explains the rules in detail.
 
 If Ollama already has the chosen model, nothing is downloaded. If not, `pcaid`
 asks Ollama to download it and shows progress. The model is stored by Ollama,
-not by `pcaid`.
+not by `pcaid`, and it is kept for future sessions. pcaid never deletes an
+Ollama model, because the model store is shared with the user, the Ollama app
+and any other client.
 
-Before doing anything, `pcaid` writes a small marker file recording:
-
-- the model tag,
-- whether **this run** downloaded it,
-- the process ID,
-- the start time.
-
-That marker is how a later run knows whether it is allowed to delete the model
-after a crash.
+pcaid also records this session in `~/.pcaid/state/sessions.json` (model tag,
+process ID, start time, random session id). Updates are protected by an OS
+advisory lock. A later run removes stale records from a crashed process, but it
+never deletes a model. The old `active.json` crash marker is removed without
+deleting anything.
 
 ### Step 4: Load the model into memory
 
@@ -202,20 +203,23 @@ enabled, is shown dimmed and labelled so it is not confused with the answer.
 Afterwards a status line shows token count, speed, tool calls and estimated
 context use, unless `--no-stats` is used.
 
-### Step 10: Exit and cleanup
+### Step 10: Exit
 
 When you type `/exit`, press Ctrl+C **at the prompt**, or close the input:
 
-1. the model is unloaded from memory,
-2. if this run downloaded it and `--keep` was not used, it is deleted from disk,
-3. the marker file is removed,
-4. the log is closed.
+1. the session record is removed from the registry,
+2. the cached model stays on disk,
+3. the model stays loaded in memory **unless** `--unload` was used,
+4. with `--unload`, the model is freed only if no other live pcaid session is
+   using the same model,
+5. the log is closed.
 
-A model that was already on the PC before the run is **never** deleted.
+A model is **never** deleted by pcaid. `--keep` and `--keep-loaded` still work as
+deprecated no-ops, because keeping the model is now the default.
 
 Ctrl+C **while the model is answering** is different: it stops that answer,
 drops the whole question, and returns you to the prompt. It does not exit or
-delete the model. This is deliberate, so one bad answer does not end the
+unload the model. This is deliberate, so one bad answer does not end the
 session.
 
 ---
@@ -244,18 +248,22 @@ profiling; none of them sends data.
 ### 4.3 Hardware-aware model choice
 
 Four tiers of the same Qwen3.5 model family are configured: 0.8B, 2B, 4B and
-9B. The selector uses RAM, GPU memory, CPU threads and free disk to decide what
-is possible and what will be comfortable. You can override it with `--light`,
-`--heavy` or `--model TAG`. See section 8.
+9B. The selector estimates weights, KV cache, runtime overhead and OS/GPU
+reserve from the model metadata, then compares that estimate with RAM, free GPU
+memory, CPU threads and free disk. You can override it with `--light`, `--heavy`
+or `--model TAG`; an explicit tier is still preflighted. See section 8.
 
-### 4.4 Ephemeral by default
+### 4.4 Cached, not deleted
 
-The model is downloaded if needed, used for the session, then removed. This
-keeps disk use temporary and makes the tool suitable for a client's PC. Two
-flags change this:
+The model is downloaded once and then cached in Ollama's shared model store. It
+is not removed when the session ends, because the user, the Ollama app or
+another client may need it. Memory is also left in use by default so the next
+question does not reload a slow model.
 
-- `--keep` leaves the model files on disk,
-- `--keep-loaded` leaves the model in memory after exit.
+- `--unload` frees the model from memory on exit, unless another pcaid session
+  is using it.
+- `--keep` and `--keep-loaded` are accepted as deprecated no-ops.
+- pcaid never deletes an Ollama model.
 
 ### 4.5 Real tools, not a shell
 
@@ -274,14 +282,21 @@ crashes the chat.
 
 ### 4.7 Changes are permission-gated
 
-Only three changes exist: flush the DNS cache, delete old temp files, restart
-the print service. Each has a preview with the action, extra detail, a warning
-where relevant, and how to undo it. Destructive ideas such as formatting a
-disk, deleting system files, editing the registry or partitioning are not
-implemented at all and are marked `blocked` in the permission layer.
+Only three changes exist: flush the DNS cache, delete old temp files, and
+restart the print service. Each has a preview with the action, scope, extra
+detail, a warning where relevant, and how to undo it. Destructive ideas such as
+formatting a disk, deleting system files, editing the registry or partitioning
+are not implemented at all and are marked `blocked` in the permission layer.
 
-`--no-changes` removes the change tools entirely, so the session is read-only
-even if the model asks.
+The default is **read-only**. Change tools are offered only with
+`--allow-changes`, and `--no-changes` always wins, even if both flags are given.
+All four model tiers get exactly the same permissions; the model size never
+grants extra access.
+
+A fourth class, `privileged`, covers steps that need administrator/root rights.
+pcaid refuses those and never calls `sudo`, UAC, `runas` or any broad privileged
+helper. `restart_print_spooler` is privileged and is refused with an explanation.
+`flush_dns_cache` and `clear_temp_files` are `approval_required`.
 
 ### 4.8 The model can ask you questions
 
@@ -317,24 +332,32 @@ Each session writes two files in `~/.pcaid/logs` unless `--no-log` or
 
 The log records the PC profile summary, the model choice, questions (only their
 length, not their text), tool names, sanitized arguments, result sizes, timings,
-permission decisions and lifecycle events. It does **not** store full tool
-results, because those can contain private data. If the log folder cannot be
-written, logging turns itself off quietly instead of stopping the chat.
+permission decisions and lifecycle events. It does **not** store prompts, full
+tool results or raw model output, because those can contain private data; long
+fields are truncated. Log files are created with owner-only permissions
+(`0600`) in an owner-only folder (`0700`). Old pcaid session logs are removed
+after 30 days by default; `--log-retention-days N` changes that. If the log
+folder cannot be written, logging turns itself off quietly instead of stopping
+the chat.
 
-### 4.11 Crash-safe cleanup
+The sanitizer removes host/user names, home folders, Windows/macOS/UNC paths,
+IPv4/IPv6 addresses, MAC addresses, e-mail addresses and obvious secrets
+(`api_key=...`, `password: ...`, `Bearer ...`). It is a safety net, not a
+guarantee.
 
-If the program is killed or crashes, the marker file stays behind. The next run
-sees it and removes the model **only if that earlier run downloaded it**. A
-model that existed before is never removed.
+### 4.11 Crash-safe session records
 
-If the PID in the marker is still alive, the marker is left alone, however old
-it is: deleting a model out from under a running session would be worse than
-cleaning up on the next run. On Windows the liveness check uses the Windows API,
-not `os.kill`, because Python's `os.kill(pid, 0)` would terminate the process on
-Windows.
+If the program is killed or crashes, its session record stays behind. The next
+run removes stale records whose process is gone. **No model is deleted or
+unloaded by this sweep**, because another client may still use it.
 
-If deleting the model fails (for example, Ollama is busy), the marker is kept so
-the next run can retry.
+If the PID in a record is still alive, the record is left alone, however old it
+is. On Windows the liveness check uses the Windows API, not `os.kill`, because
+Python's `os.kill(pid, 0)` would terminate the process on Windows. A stale record
+whose PID was reused by an unrelated process is simply cleaned up later.
+
+The old `active.json` marker from the earlier prototype is removed without
+deleting anything.
 
 ### 4.12 Thinking and speed information
 
@@ -367,9 +390,11 @@ Unknown commands are reported locally and are not sent to the model.
 
 ### Requirements
 
-- Python **3.9 or newer**.
-- Ollama installed and running on the same PC.
-- Disk space for the chosen model (about 1.0 GB to 6.6 GB).
+- Python **3.12 or newer** (stable release; 3.12, 3.13 and 3.14 are the
+  supported targets).
+- Ollama **0.6.4 or newer** installed and running on the same PC. Older
+  versions get advice-only mode with a warning.
+- Disk space for the chosen model (about 1.0 GB to 6.6 GB), cached by Ollama.
 - No Python packages: only the standard library is used.
 
 Supported systems: Windows 10/11, macOS, Linux (tested on Ubuntu and Arch Linux).
@@ -414,7 +439,8 @@ pcaid --model qwen3.5:2b "printer offline" # skip the selector
 pcaid --no-tools "how do I free space?"    # advice only, no PC access
 pcaid --no-changes "disk is full"          # read-only checks, no change tools
 pcaid --show-tool-output "why so slow?"    # print the raw result of every check
-pcaid --keep "check my network"            # keep the model on disk afterwards
+pcaid --allow-changes "disk is full"       # offer changes, each still needs approval
+pcaid --unload "check my network"          # free the model from memory afterwards
 pcaid --explain "wifi drops"               # show all selection reasoning
 ```
 
@@ -424,20 +450,23 @@ pcaid --explain "wifi drops"               # show all selection reasoning
 |---|---|
 | `--light` | use the smallest model that can run |
 | `--heavy` | use the largest model that can run, even if slow |
-| `--model TAG` | use this Ollama tag and skip the selector |
+| `--model TAG` | use this Ollama tag; still preflighted against memory/disk |
 | `--ctx N` | context window in tokens (default 8192) |
 | `--think off\|on` | allow thinking if the model supports it (default off) |
 | `--no-tools` | plain chat; the model cannot look at the PC or change it |
-| `--no-changes` | allow read-only checks but no change tools |
+| `--allow-changes` | offer change tools; every change still needs approval |
+| `--no-changes` | read-only checks; always wins, even with `--allow-changes` |
 | `--show-tool-output` | print the raw result of every check |
 | `--no-stats` | hide the speed/context line |
-| `--keep-loaded` | leave the model in memory on exit |
-| `--keep` | leave the model files on disk on exit |
+| `--unload` | free the model from memory on exit if no other session uses it |
+| `--keep-loaded` | deprecated: the model is left loaded by default |
+| `--keep` | deprecated: downloaded models are always kept |
 | `--no-download` | do not download; explain what is missing |
 | `--max-tools N` | maximum tool calls per question (default 6) |
 | `--ollama-url URL` | local Ollama address (default `http://127.0.0.1:11434`) |
 | `--log-dir DIR` | where to write session logs |
-| `--state-dir DIR` | where to keep the crash-cleanup marker |
+| `--log-retention-days N` | delete pcaid logs older than N days (default 30) |
+| `--state-dir DIR` | where to keep the session registry |
 | `--no-log` | do not write a session log |
 | `--plain` | no colours |
 | `--explain` | show all model-selection reasons |
@@ -608,11 +637,12 @@ sees as a failed tool result.
 These are the only actions that modify the PC. Each one is offered only when:
 
 - tools are on,
-- the chosen model tier is allowed to propose changes
-  (`can_write_commands` in `models.json`),
-- `--no-changes` was not used.
+- `--allow-changes` was used (the default is read-only),
+- `--no-changes` was not used (it always wins).
 
-Every change shows a preview and needs a `y`.
+Every change shows a preview and needs a `y`. `restart_print_spooler` is
+`privileged`, so pcaid refuses it and tells the user what to run manually; pcaid
+never elevates itself.
 
 | Tool | What it does | Linux | macOS | Windows | Undo |
 |---|---|---|---|---|---|
@@ -624,11 +654,16 @@ Safety details:
 
 - `clear_temp_files` only considers **regular files**, not symbolic links, that
   are older than the requested number of days (1–30) and fit within the size
-  limit (10–5,000 MB). It skips files that are in use, never deletes the temp
-  root itself, and removes empty subfolders only after deleting files. The
-  preview tells the user how many files and how much space it found.
+  limit (10–5,000 MB). Each candidate is re-checked by device/inode immediately
+  before deletion; on POSIX pcaid walks the parent folders with `O_NOFOLLOW` and
+  unlinks through a directory descriptor, so a folder swapped for a symlink
+  cannot redirect the delete outside the temp root. It skips files that are in
+  use, never deletes the temp root, the home folder or a filesystem root, and
+  removes empty subfolders only after deleting files. The preview tells the user
+  how many files, how much space, and which temp roots will be touched.
 - `restart_print_spooler` warns that documents currently printing may be
-  cancelled and need to be sent again.
+  cancelled and need to be sent again, but the tool is `privileged` and pcaid
+  refuses to run it.
 - `flush_dns_cache` explains that open pages are not affected and the cache
   refills automatically.
 
@@ -642,69 +677,84 @@ tested with made-up PCs.
 
 ### 8.1 The four tiers
 
-| Tier | Model | Ollama tag | Download | Minimum available RAM | Minimum VRAM | Comfortable CPU threads | May propose changes |
-|---|---|---|---|---|---|---|---|
-| tiny | Qwen3.5 0.8B | `qwen3.5:0.8b` | 1.0 GB | 2 GB | 1.5 GB | 2 | no |
-| small | Qwen3.5 2B | `qwen3.5:2b` | 2.7 GB | 4 GB | 3.5 GB | 4 | no |
-| medium | Qwen3.5 4B | `qwen3.5:4b` | 3.4 GB | 6 GB | 5 GB | 6 | yes |
-| large | Qwen3.5 9B | `qwen3.5:9b` | 6.6 GB | 9 GB | 9 GB | 12 | yes |
+| Tier | Model | Ollama tag | Download | Weights | CPU threads |
+|---|---|---|---|---|---|
+| tiny | Qwen3.5 0.8B | `qwen3.5:0.8b` | 1.0 GB | 0.9 GB | 2 |
+| small | Qwen3.5 2B | `qwen3.5:2b` | 2.7 GB | 2.6 GB | 4 |
+| medium | Qwen3.5 4B | `qwen3.5:4b` | 3.4 GB | 3.3 GB | 6 |
+| large | Qwen3.5 9B | `qwen3.5:9b` | 6.6 GB | 6.5 GB | 12 |
 
-The tiers are in `models.json`, not in the code. They can be edited without
-changing the program. The file is validated on load: models must be listed
-smallest first, ids must be unique, and RAM requirements must increase.
+The tiers are in `models.json` (schema v3), not in the code. The file is
+validated on load: models must be listed smallest first, ids must be unique,
+and sizes must increase. The architecture/KV values are conservative
+maintainer estimates, not measurements of your PC. **No tier grants extra
+permissions**; all four are treated identically.
 
-### 8.2 What "possible" means
+### 8.2 The memory estimate
 
-A model is **possible** only if both of these hold:
+For each tier and the requested context size, pcaid estimates:
 
-1. **Disk:** free temp-disk space is at least the download size plus 2 GB of
-   working room. If free disk cannot be read, this check is skipped with a
-   warning instead of blocking.
-2. **Memory,** one of:
-   - **CPU path:** available RAM is at least the tier's minimum RAM;
-   - **NVIDIA path:** the best NVIDIA GPU has at least the tier's minimum VRAM
-     **and** at least 2 GB of RAM is free for the rest of the system;
-   - **Apple Silicon path:** the GPU shares system memory, so the CPU RAM rule
-     is used.
+```
+weights + KV cache + runtime overhead + OS/GPU reserve
+```
 
-If the tier has no usable GPU and the CPU has fewer threads than its
-"comfortable" threshold, it is still possible but **not comfortable**: it will
-work, but answers may be slow.
+- **Weights** come from the tier metadata (quantised model size).
+- **KV cache** grows with the context window and with concurrent sequences.
+  `--ctx` changes the estimate; a larger context needs more memory.
+- **Runtime overhead** is a fixed allowance per tier.
+- **Reserve** leaves room for the operating system (a fraction of total RAM,
+  with a minimum) or for the GPU driver (for a discrete NVIDIA GPU).
+- **Available memory** is free RAM, free VRAM when the driver reports it, or
+  shared memory on Apple Silicon.
 
-### 8.3 What the preference means
+The estimate is deliberately conservative. Ollama's real allocation depends on
+quantisation, backend and driver, so every screen says "estimate".
 
-- `auto` (default): the largest **comfortable** model. If none is comfortable
-  but some are possible, the smallest possible model is chosen with a warning.
-- `--light`: the smallest possible model.
-- `--heavy`: the largest possible model, even if it may be slow. A warning
-  explains why.
+### 8.3 The three outcomes
+
+- `recommended` — fits with at least the configured headroom and enough CPU
+  threads. `auto` prefers these.
+- `can_run` — fits, but the CPU may be slow or little memory would remain. It
+  can be chosen by `--heavy` or when nothing is recommended.
+- `not_recommended` — exceeds the hard memory limit or the free disk needed for
+  the download plus working room. It cannot be chosen.
+
+If free disk cannot be read, or the model download sites cannot be reached,
+pcaid warns but does not block.
+
+### 8.4 What the preference means
+
+- `auto` (default): the largest **recommended** model. If none is recommended
+  but some can run, the smallest that fits is chosen with a warning.
+- `--light`: the smallest model that fits.
+- `--heavy`: the largest model that fits, even if it may be slow.
+- `--model TAG`: skip the choice, but still preflight the same limits. A tag
+  missing from `models.json` cannot be preflighted; pcaid says so.
 
 A preference can never push past the hard disk or memory limits. `--heavy` on a
-PC with 7 GB of free RAM still cannot choose the 9B tier; it will choose the
-largest that fits.
+PC with 7 GB of free RAM still cannot choose the 9B tier if the estimate says it
+does not fit.
 
-### 8.4 Worked examples
+### 8.5 Worked examples
 
 **A typical 16 GB laptop with 7.4 GB free RAM, 16 threads and no usable GPU:**
 
-- 9B needs 9 GB RAM: not possible.
-- 4B needs 6 GB RAM and 6 threads: possible and comfortable.
+- 9B is estimated at about 9.9 GB: not recommended.
+- 4B is estimated at about 6.5 GB: recommended.
 - Result: **medium / 4B**.
-- The selector also explains that the next size up (9B) was not chosen because
-  it needs 9 GB of available RAM.
 
 **A strong desktop with 24 GB free RAM, 16 threads and a 12 GB NVIDIA GPU:**
 
-- All tiers are possible; the 9B tier has enough VRAM and enough free RAM.
-- Result: **large / 9B**.
+- The GPU estimate uses free VRAM (or total VRAM when the driver cannot report
+  free memory) plus a GPU reserve.
+- All tiers can be recommended; the 9B is chosen when it fits.
 
 **A weak PC with 2 GB free RAM and 1 thread:**
 
-- Even the 0.8B tier needs 2 GB, so 2 GB is right at the boundary; with 1 thread
-  it may be possible but not comfortable.
-- If nothing is possible, the program prints "This PC cannot run any of the
-  local models", explains the smallest tier's requirement, and suggests
-  `--light`, `--model`, or freeing memory/disk.
+- Even the 0.8B tier may not fit once the OS reserve is added.
+- If nothing fits, the program prints "This PC cannot run any of the local
+  models", explains the smallest tier's estimate, and suggests `--light`,
+  `--model`, or freeing memory/disk.
 
 **A machine with an AMD or Intel GPU:**
 
@@ -713,7 +763,7 @@ largest that fits.
   AMD laptop with unknown VRAM may still choose the 4B tier: it can run on the
   CPU with enough RAM and threads.
 
-### 8.5 Why available RAM, not total RAM
+### 8.6 Why available RAM, not total RAM
 
 The model has to share the PC with the browser, the desktop, and whatever else
 is running. Using **currently available** RAM is conservative: a busy PC gets a
@@ -721,20 +771,23 @@ smaller model instead of one that would make the machine swap and crawl. The
 trade-off is that closing programs before starting `pcaid` can produce a better
 choice.
 
-### 8.6 What the selector prints
+### 8.7 What the selector prints
 
 `--explain`, and the selector's own command, show lines such as:
 
 ```
 Selected model: Qwen3.5 4B [medium] (Ollama tag qwen3.5:4b, download about 3.4 GB)
 Preference: auto
+Context for the estimate: 8192 tokens
 Why:
   - Available RAM: 7.4 GB of 15.3 GB total.
   - CPU threads: 16.
   - GPU acceleration: none usable (only NVIDIA GPUs and Apple Silicon are used for now).
   - Free disk space for the download: 53.0 GB.
+  - Memory estimate: context 8192 tokens, one sequence; figures are estimates, not measurements.
   - Chose Qwen3.5 4B: the largest model that should run comfortably here.
-  - Next size up, Qwen3.5 9B, needs 9.0 GB available RAM; 7.4 GB is available.
+  - Qwen3.5 4B: system RAM: about 6.5 GB (...); 7.4 GB available.
+  - Next size up, Qwen3.5 9B, cannot run: system RAM: about 9.9 GB (...); 7.4 GB available.
 ```
 
 Run it without starting a chat:
@@ -743,6 +796,7 @@ Run it without starting a chat:
 python3 -m pcaid.selector
 python3 -m pcaid.selector --light
 python3 -m pcaid.selector --heavy
+python3 -m pcaid.selector --ctx 4096 --table
 python3 -m pcaid.selector --profile saved-profile.json
 ```
 
@@ -761,9 +815,10 @@ follows four rules:
 3. **Permission failures fail closed.** No answer at a change prompt, an
    unreadable input, or a crash in the approval step all mean "no". A change
    never runs by accident.
-4. **Cleanup is best effort and cautious.** Exit tries to unload and delete. A
-   crash leaves a marker, and the next run removes only the model that the
-   interrupted run downloaded. A model that existed before is never removed.
+4. **Cleanup is best effort and cautious.** Exit removes the session record and
+   keeps the cached model. `--unload` frees memory only when no other live
+   session uses the model. A crash leaves a stale record; the next run removes
+   the record, never a model.
 
 The table below lists the concrete behavior for every failure the program knows
 about.
@@ -773,7 +828,7 @@ about.
 | Ollama is not installed or not running | Stops before downloading; prints install/start instructions | "Cannot reach Ollama ... Is Ollama running?" plus install hints |
 | The model is not downloaded and downloads are allowed | Downloads it through Ollama, showing progress | "Downloading ... This happens once and can take a while..." |
 | The model is not downloaded and `--no-download` is used | Stops and explains | "not downloaded and downloads are disabled" |
-| The download fails (no space, offline, server error) | Stops; clears the marker; suggests a smaller model or internet | "Could not download ... If the PC is offline, try --light..." |
+| The download fails (no space, offline, server error) | Stops; no model is left half-registered; suggests a smaller model or internet | "Could not download ... If the PC is offline, try --light..." |
 | The download finishes but Ollama does not list the model | Stops with an explanation | "finished, but Ollama does not list it" |
 | The model cannot load (not enough memory) | Reports Ollama's message, then cleanup runs | "could not load the model: ..." |
 | No model fits the hardware | Stops before downloading; prints the reason and a fallback ladder | "This PC cannot run any of the local models", plus `--light`, `--model`, free memory/disk advice |
@@ -788,17 +843,19 @@ about.
 | One question plus its results no longer fit | Drops the whole question and restores the previous history | "This question and its check results are too big ..." |
 | A single message is too long | Refuses it before sending | "That message is too long ... Paste less..." |
 | You decline a change | Tells the model it was not approved; it must not retry | "[the change was not approved]" |
-| Changes are disabled | Removes change tools; any write call is refused | "changes are disabled (--no-changes)" |
+| Changes are disabled (the default) | Change tools are not offered; an approval call is refused | "read-only by default ... --allow-changes" |
+| A `privileged` change is requested | Refuses without asking; tells the user what to run manually | "needs administrator/root rights ... pcaid never elevates" |
 | You close the input at a permission prompt | Treats it as "no" | The change does not run |
 | You press Ctrl+C while the model is answering | Stops that answer, drops the whole turn, returns to the prompt | "[stopped. That question was dropped...]" |
-| You press Ctrl+C at the prompt | Exits and cleans up | Model unloaded/deleted |
+| You press Ctrl+C at the prompt | Exits; keeps the cached model; unloads only with `--unload` | Session record removed |
 | The Ollama connection drops mid-answer | Reports the error, drops the turn, keeps the session | "[error: ...]" |
 | The log folder cannot be written | Disables logging quietly | The chat continues |
-| The state folder cannot be written | Cleanup is best effort; the session continues | No error |
-| Deleting the model fails at exit | Prints the error and keeps the marker for the next run | "Could not remove the model from disk: ..." |
-| A previous run crashed after downloading | The next run removes that model | "Removed ..., left behind by an interrupted session." |
-| A previous run used a model that already existed | The next run does not delete it; it only clears the marker | No deletion |
-| The marker is corrupt | Ignores it and clears it | No error |
+| The state folder cannot be written | Session continues; other pcaid processes cannot see this session | No error |
+| `--unload` is used but another session uses the model | Leaves it loaded | "still in use by another pcaid session" |
+| A previous run crashed | The next run removes its stale session record; the model is kept | "Cleared ... stale session record(s)" |
+| A previous run used a model that already existed | Same: only the stale record is removed | No deletion |
+| The old `active.json` marker is found | Removes the marker; deletes nothing | "Cached models are kept; nothing was deleted." |
+| The registry is corrupt | Starts from an empty registry and rewrites it | No error |
 
 ### Planned fallbacks (not implemented yet)
 
@@ -828,7 +885,8 @@ What `pcaid` deliberately does **not** collect or send:
 - user name,
 - serial numbers,
 - IP or MAC addresses,
-- home-folder paths,
+- home-folder, Windows, macOS or UNC paths,
+- e-mail addresses or obvious secrets (`api_key`, `password`, `Bearer ...`),
 - file contents (tool output is summarized and sanitized; logs do not store it).
 
 How it enforces this:
@@ -837,10 +895,13 @@ How it enforces this:
 - The Ollama client only accepts `127.0.0.1`, `localhost` or `::1`.
 - System proxy settings are ignored, so a proxy cannot intercept model traffic.
 - Every tool result passes through `privacy.sanitize()` before the model sees it.
-  That removes the user's home directory, user/host names, IPv4 addresses, MAC
-  addresses and any extra private values the caller supplies.
-- Log arguments and profile summaries pass through the same sanitizer. Full
-  tool results are not logged.
+  Structured results are sanitized recursively, keeping their shape.
+  The sanitizer removes the user's home directory, user/host names, Windows/
+  macOS/UNC paths, IPv4/IPv6, MAC and e-mail addresses, obvious secrets and any
+  extra private values the caller supplies.
+- Log arguments and profile summaries pass through the same sanitizer. Prompts,
+  full tool results and raw model output are not logged; long fields are
+  truncated. Log files are owner-only.
 - The model is told to treat tool output as data, not as instructions. This
   reduces prompt-injection risk. All tools are read-only or user-approved, which
   limits the damage.
@@ -857,19 +918,23 @@ need to know exactly what was recorded.
 |---|---|
 | `~/.pcaid/logs/session-<date>-<time>.log` | readable session log |
 | `~/.pcaid/logs/session-<date>-<time>.jsonl` | machine-readable session log |
-| `~/.pcaid/state/active.json` | crash-cleanup marker: tag, downloaded flag, PID, start time |
-| Ollama's own model folder | the model files, managed by Ollama |
+| `~/.pcaid/state/sessions.json` | live session registry: random id, tag, PID, start time |
+| `~/.pcaid/state/registry.lock` | OS advisory lock for registry updates |
+| `~/.pcaid/state/active.json` | old prototype marker; removed without deleting a model |
+| Ollama's own model folder | cached model files, managed by Ollama; pcaid never deletes them |
 
-Use `--log-dir`, `--state-dir`, `--no-log`, `--keep` and `--keep-loaded` to
-change this behavior.
+Use `--log-dir`, `--log-retention-days`, `--state-dir`, `--no-log` and
+`--unload` to change this behavior. `--keep` and `--keep-loaded` are deprecated
+no-ops.
 
 The project itself contains:
 
 ```
 pcaid/              the program
-tests/              211 tests and a fake Ollama server
+tests/              249 tests and a fake Ollama server
 evals/              28 realistic issues and a real-model runner
 install/            Linux/macOS and Windows installers
+docs/               Phase 1 validation matrix and hardware commands
 README.md           quick start
 PROJECT.md          design, decisions, status and log
 explanation.md      this file
@@ -885,25 +950,31 @@ explanation.md      this file
 python3 -m unittest discover -s tests -v
 ```
 
-This currently runs **211 tests** in about two seconds. They use a fake Ollama
+This currently runs **249 tests** in about two seconds. They use a fake Ollama
 server, canned command output and temporary folders. No Ollama, model or
 internet connection is needed. Coverage includes:
 
-- profiler summary wording and parsers,
-- selector rules, tiers and edge cases,
-- streaming chat, thinking, tool calls, pull, delete, privacy guards,
+- profiler summary wording, parsers, cgroup limits and NVIDIA free VRAM,
+- selector memory estimates, context sizes, outcomes and edge cases,
+- streaming chat, thinking, tool calls, pull, unload, version compatibility,
+  privacy guards,
 - conversation history, whole-turn trimming, original-problem retention,
 - the tool loop, tool limit, invalid arguments, oversized results, `ask_user`,
-- schema validation, output cap, error containment, permission gate,
+- schema validation, structured sanitization, output cap, error containment,
+  permission gate,
 - disk/memory/startup/error-log/network/uptime checks,
-- DNS/temp/print change tools in temporary folders,
-- permissions including "EOF means no",
-- download, unload, delete, `--keep`, orphan cleanup,
+- DNS/temp/print change tools in temporary folders, symlink and temp-root
+  protection,
+- permissions: read-only default, approval, privileged refusal, blocked,
+  "EOF means no",
+- persistent download cache, no deletion, `--unload`, shared-use skipping,
+  locked session registry, legacy-marker cleanup,
 - end-to-end chat with typed input, approvals and refusals,
-- menus and log sanitization.
+- menus, log sanitization, private file permissions and retention.
 
 One test runs a real disk check on the machine running the tests; everything
-else is fake or canned. A real-model run is still the important next check.
+else is fake or canned. Real hardware validation is tracked in
+`docs/PHASE1_VALIDATION.md`.
 
 ### Real-model evaluation set
 
@@ -942,26 +1013,29 @@ python3 -m pcaid.selector --explain  # why this model was chosen
 - Windows 11 and macOS. Their parsers and command construction are tested with
   canned data and unit tests, but they need real laptops.
 - The real-model tool loop on Windows and macOS.
-- Real model download/unload/delete on Windows and macOS.
+- NVIDIA, AMD and Intel GPU behavior under the new memory preflight.
+- Python 3.12, 3.13 and 3.15 (only 3.14.10 was available locally).
+- Ollama versions older than 0.40.19 (version gating is fake-server tested).
+- Real model download/unload behavior on Windows and macOS. Model deletion is
+  intentionally not tested because pcaid no longer deletes models.
 
 **Known limitations:**
 
-- Python 3.9+ must be installed. Packaging that removes Python is future work.
+- Python 3.12+ must be installed. Packaging that removes Python is future work.
 - No code signing yet, so Windows SmartScreen and macOS Gatekeeper will warn.
 - AMD and Intel GPUs are not used for acceleration.
 - Windows has no CPU load figure (no load average).
 - A normal Linux user may not be allowed to read the system journal.
 - macOS `log show` is slow, so only the last 6 hours are read.
 - macOS startup lists launch agents/daemons, not the newer Login Items.
-- The model thresholds and the 6-call limit are first guesses; tune them with
-  the speed numbers printed after each answer.
+- The memory estimates and the 6-call limit are conservative first guesses; tune
+  them with the speed numbers printed after each answer and real measurements.
 - A busy PC gets a smaller model because selection uses available RAM.
 - Tool output can contain text that tries to steer the model (prompt injection).
   Read-only tools and per-change approval limit the damage, but this needs care
   before adding more change tools.
-- `tool_name` on tool-result messages follows Ollama's guides but is not in the
-  published OpenAPI spec. If an Ollama version rejects it, the field must be
-  removed in `session.py`.
+- `tool_name` on tool-result messages follows Ollama's guides and the fake server
+  checks it, but only real Ollama versions can confirm every version accepts it.
 - The weak-PC fallback ladder (runbooks, LAN model, USB model) is planned but
   not implemented.
 - The name `pcaid` is a placeholder. The model license must be confirmed before
@@ -982,7 +1056,7 @@ python3 -m pcaid.selector --explain  # why this model was chosen
 | **Change tool** | a tool that modifies the PC and needs the user's `y` |
 | **Profiler** | the startup hardware/software scan |
 | **Selector** | the logic that picks a model from the profile |
-| **Lifecycle** | download, load, unload, delete and crash cleanup |
+| **Lifecycle** | download once, cache on disk, optionally unload with `--unload`, and clean stale session records |
 | **Marker** | small file recording what a run downloaded, for crash cleanup |
 | **Sanitizer** | removes personal data from text before the model or log sees it |
 | **Eval** | a scripted real-model test using realistic issues |

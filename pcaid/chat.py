@@ -7,8 +7,9 @@ What happens, in order:
   3. Talk to the Ollama server on this PC; download the model if needed.
   4. Load the model into memory, telling the user while it waits.
   5. Chat. The model can run the read-only checks, ask the user questions, and
-     (on capable tiers) propose changes that the user must approve.
-  6. On exit: unload the model, and remove it from disk unless --keep.
+     (only with --allow-changes) propose changes that the user must approve.
+  6. On exit: leave the cached model on disk. It is also left loaded unless
+     --unload is given, because other clients may share it.
 
 Examples (run from the project root):
     python -m pcaid "my laptop is very slow since yesterday"
@@ -36,7 +37,8 @@ from .permissions import PermissionManager
 from .profiler import collect_profile, summarize
 from .prompts import build_system_prompt
 from .runtime import Lifecycle
-from .selector import (find_model, format_selection, load_models, select_model)
+from .selector import (assess_model, find_model, format_selection, load_models,
+                       select_model)
 from .session import (DEFAULT_MAX_TOOL_CALLS, DEFAULT_NUM_CTX, MessageTooLong,
                       Notice, Session, SessionStats, ToolDone, ToolStart)
 from .toolbox import ToolContext, Toolbox
@@ -73,16 +75,20 @@ def _parse_args(argv: Optional[list] = None) -> argparse.Namespace:
                         help="let models that support it reason before answering (slower; default off)")
     parser.add_argument("--no-tools", action="store_true",
                         help="plain chat: the model cannot run checks or change anything")
+    parser.add_argument("--allow-changes", action="store_true",
+                        help="offer change tools (each one still needs your approval)")
     parser.add_argument("--no-changes", action="store_true",
-                        help="allow read-only checks but no change tools")
+                        help="read-only; this always wins, even with --allow-changes")
     parser.add_argument("--show-tool-output", action="store_true",
                         help="print the raw result of every check")
     parser.add_argument("--no-stats", action="store_true",
                         help="hide the speed/context line after each answer")
     parser.add_argument("--keep-loaded", action="store_true",
-                        help="do not unload the model from memory on exit")
+                        help="deprecated: the model is left loaded by default")
+    parser.add_argument("--unload", action="store_true",
+                        help="free the model from memory on exit (skipped if another session uses it)")
     parser.add_argument("--keep", action="store_true",
-                        help="do not delete the model from disk on exit")
+                        help="deprecated: downloaded models are always kept (Ollama cache)")
     parser.add_argument("--no-download", action="store_true",
                         help="do not download a missing model; explain instead")
     parser.add_argument("--max-tools", type=int, default=DEFAULT_MAX_TOOL_CALLS, metavar="N",
@@ -91,8 +97,10 @@ def _parse_args(argv: Optional[list] = None) -> argparse.Namespace:
                         help=f"local Ollama address (default {DEFAULT_URL})")
     parser.add_argument("--log-dir", metavar="DIR",
                         help="where to write session logs (default ~/.pcaid/logs)")
+    parser.add_argument("--log-retention-days", type=int, default=30, metavar="N",
+                        help="delete pcaid session logs older than N days (default 30)")
     parser.add_argument("--state-dir", metavar="DIR",
-                        help="where to keep the crash-cleanup marker (default ~/.pcaid/state)")
+                        help="where to keep the session registry (default ~/.pcaid/state)")
     parser.add_argument("--no-log", action="store_true", help="do not write a session log")
     parser.add_argument("--plain", action="store_true", help="no colours")
     parser.add_argument("--explain", action="store_true",
@@ -128,21 +136,38 @@ def _ladder() -> str:
 
 def _pick_model(args: argparse.Namespace, profile: dict, console: Console):
     """Return (tag, ModelSpec or None). Prints the choice and reasons."""
-    models, headroom = load_models()
+    models, settings = load_models()
 
     if args.model:
         spec = find_model(models, args.model)
         if spec is not None:
+            # An explicit tier is still held to the hardware limits. Refusing
+            # before the download/load is much friendlier than an OOM crash.
+            assessment = assess_model(spec, profile=profile, settings=settings,
+                                      context_tokens=args.ctx)
+            if not assessment.possible:
+                console.print(console.red(
+                    f"{spec.name} ({args.model}) cannot run on this PC: "
+                    f"{assessment.problem}"
+                ))
+                console.print(_ladder())
+                return None, None
             console.line("Model:", f"{spec.name} ({args.model}) - chosen with --model")
+            if assessment.outcome != "recommended":
+                console.print(console.yellow("  warning: " + assessment.problem))
         else:
             console.line("Model:", f"{args.model} (chosen with --model; not a listed tier)")
+            console.print(console.yellow(
+                "  warning: this tag is not in models.json, so pcaid cannot "
+                "preflight its memory use."
+            ))
         return args.model, spec
 
     preference = "light" if args.light else "heavy" if args.heavy else "auto"
-    selection = select_model(profile, models, preference, headroom)
+    selection = select_model(profile, models, preference, settings, args.ctx)
     if selection.model is None:
         console.print(console.red("This PC cannot run any of the local models."))
-        console.print(format_selection(selection))
+        console.print(format_selection(selection, show_table=True))
         console.print(_ladder())
         return None, None
 
@@ -150,7 +175,7 @@ def _pick_model(args: argparse.Namespace, profile: dict, console: Console):
     for warning in selection.warnings:
         console.print(console.yellow("  warning: " + warning))
     if args.explain:
-        console.print(format_selection(selection))
+        console.print(format_selection(selection, show_table=True))
     return selection.model.ollama_tag, selection.model
 
 
@@ -333,7 +358,8 @@ def main(argv: Optional[list] = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")  # never crash on an odd console character
     console = Console(color=not args.plain)
-    logbook = LogBook(args.log_dir, enabled=not args.no_log)
+    logbook = LogBook(args.log_dir, enabled=not args.no_log,
+                      retention_days=args.log_retention_days)
     client: Optional[OllamaClient] = None
     tag: Optional[str] = None
     downloaded = False
@@ -362,8 +388,15 @@ def main(argv: Optional[list] = None) -> int:
             logbook.event("ollama_error", error=str(exc))
             return 1
 
+        compatibility = client.check_compatibility()
+        for warning in compatibility.warnings:
+            console.print(console.yellow("Warning: " + warning))
+        logbook.event("ollama_version", version=compatibility.version,
+                      supports_capabilities=compatibility.supports_capabilities)
+
         lifecycle = Lifecycle(
             client,
+            unload=args.unload,
             keep_model=args.keep,
             keep_loaded=args.keep_loaded,
             state_dir=args.state_dir,
@@ -387,7 +420,7 @@ def main(argv: Optional[list] = None) -> int:
 
         try:
             think = _resolve_thinking(client, tag, args.think, console)
-            tools_supported = client.supports_tools(tag)
+            tools_supported = client.supports_tools(tag) and compatibility.can_use_tools
         except OllamaError as exc:
             console.print(console.red(f"Error: {exc}"))
             return 1
@@ -401,10 +434,16 @@ def main(argv: Optional[list] = None) -> int:
 
         tools_on = not args.no_tools and tools_supported
         if not args.no_tools and not tools_supported:
-            console.print(console.yellow(
-                "This model does not report tool support, so the chat will only give advice."))
-        can_write = bool(spec.can_write_commands) if spec else True
-        changes_allowed = tools_on and can_write and not args.no_changes
+            if not compatibility.can_use_tools:
+                console.print(console.yellow(
+                    "This Ollama version cannot verify tool support, so the chat will "
+                    "only give advice."))
+            else:
+                console.print(console.yellow(
+                    "This model does not report tool support, so the chat will only give advice."))
+        # Permissions belong to the application, never to the model tier.
+        # Read-only is the default; --no-changes always wins.
+        changes_allowed = bool(tools_on and args.allow_changes and not args.no_changes)
 
         family = (profile.get("os") or {}).get("family")
         toolbox = None
@@ -414,13 +453,13 @@ def main(argv: Optional[list] = None) -> int:
                 tools += build_action_tools(family)
             permissions = PermissionManager(
                 confirmer=console.confirm,
-                allow_changes=not args.no_changes,
+                allow_changes=changes_allowed,
                 log=logbook,
             )
             context = ToolContext(
                 family=family or "",
                 asker=console.ask_menu,
-                allow_changes=not args.no_changes,
+                allow_changes=changes_allowed,
             )
             toolbox = Toolbox(tools, context, permissions=permissions, log=logbook)
 
@@ -431,7 +470,7 @@ def main(argv: Optional[list] = None) -> int:
         base_prompt = build_system_prompt(
             pc_summary, os_name, os_family,
             variant=variant,
-            can_write_commands=changes_allowed,
+            allow_changes=changes_allowed,
             max_tool_calls=args.max_tools,
         )
 
@@ -448,9 +487,13 @@ def main(argv: Optional[list] = None) -> int:
         if toolbox is None:
             console.print(console.dim("Tool access is off: the model can only give advice."))
         elif changes_allowed:
-            console.print(console.dim("The model may run read-only checks. Any change needs your approval."))
+            console.print(console.dim(
+                "The model may run read-only checks. Any change needs your approval, "
+                "and privileged steps are never run by pcaid."))
         else:
-            console.print(console.dim("The model may run read-only checks only."))
+            console.print(console.dim(
+                "The model may run read-only checks only (the default). "
+                "Use --allow-changes to offer approved changes."))
         if logbook.path:
             console.print(console.dim("Log: " + str(logbook.path)))
 

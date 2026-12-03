@@ -13,10 +13,10 @@ die() {
     exit 1
 }
 
-command -v python3 >/dev/null 2>&1 || die "python3 was not found. Install Python 3.9 or newer."
-python3 - <<'PY' || die "Python 3.9 or newer is required."
+command -v python3 >/dev/null 2>&1 || die "python3 was not found. Install Python 3.12 or newer."
+python3 - <<'PY' || die "Python 3.12 or newer (stable) is required."
 import sys
-if sys.version_info < (3, 9):
+if sys.version_info < (3, 12):
     raise SystemExit(1)
 PY
 

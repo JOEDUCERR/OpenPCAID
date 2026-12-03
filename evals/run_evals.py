@@ -169,7 +169,7 @@ def main(argv: Optional[list] = None) -> int:
     os_name = os_info.get("name")
     prompt = build_system_prompt(
         summarize(profile), os_name, family,
-        variant="tools", can_write_commands=False, max_tool_calls=args.max_tools,
+        variant="tools", allow_changes=False, max_tool_calls=args.max_tools,
     )
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")

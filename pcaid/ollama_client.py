@@ -13,18 +13,53 @@ Privacy rules enforced here:
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterator, Optional, Union
 from urllib.parse import urlparse
 
 DEFAULT_URL = "http://127.0.0.1:11434"
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
 
+# Version gates, from the Ollama release notes:
+#   0.6.4  /api/show and `ollama show` report capabilities, including "tools"
+#   0.10.0 /api/ps reports the loaded context_length
+MIN_CAPABILITIES_VERSION = (0, 6, 4)
+MIN_CONTEXT_LENGTH_VERSION = (0, 10, 0)
+MIN_RECOMMENDED_VERSION = MIN_CAPABILITIES_VERSION
+
 
 class OllamaError(Exception):
     """A problem talking to Ollama. The message is written to be shown to the user."""
+
+
+def parse_version(text: Any) -> Optional[tuple]:
+    """Parse '0.40.19' into (0, 40, 19). Return None if it is not a version."""
+    match = re.match(r"^\s*(\d+)\.(\d+)(?:\.(\d+))?", str(text or ""))
+    if not match:
+        return None
+    return tuple(int(part or 0) for part in match.groups())
+
+
+def version_at_least(version: Any, minimum: tuple) -> bool:
+    parsed = parse_version(version)
+    return parsed is not None and parsed >= minimum
+
+
+@dataclass(frozen=True)
+class Compatibility:
+    """What a particular Ollama version can be trusted to report."""
+    version: str
+    parsed: Optional[tuple]
+    supports_capabilities: bool
+    supports_context_length: bool
+    warnings: list = field(default_factory=list)
+
+    @property
+    def can_use_tools(self) -> bool:
+        return self.supports_capabilities
 
 
 @dataclass(frozen=True)
@@ -120,6 +155,8 @@ class OllamaClient:
         self.timeout = timeout
         # An empty ProxyHandler means "no proxy, whatever the system says".
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._version: Optional[str] = None
+        self._show_cache: dict = {}
 
     # -- plumbing -----------------------------------------------------------
 
@@ -159,7 +196,45 @@ class OllamaClient:
     # -- simple calls -------------------------------------------------------
 
     def version(self) -> str:
-        return str(self._get_json("/api/version").get("version", "unknown"))
+        if self._version is None:
+            self._version = str(self._get_json("/api/version").get("version", "unknown"))
+        return self._version
+
+    def check_compatibility(self) -> Compatibility:
+        """Check the running Ollama version against the API features we use.
+
+        Older servers still work for plain chat, but their tool capability
+        reports and loaded-context reporting are missing or unreliable. The
+        caller can then fall back to advice-only mode instead of guessing.
+        """
+        warnings: list = []
+        try:
+            raw = self.version()
+        except OllamaError as exc:
+            return Compatibility("unknown", None, False, False,
+                                 [f"Could not read the Ollama version ({exc})."])
+        parsed = parse_version(raw)
+        if parsed is None:
+            warnings.append(
+                f"Ollama reported an unrecognised version {raw!r}; capability "
+                "checks were skipped."
+            )
+            return Compatibility(raw, None, False, False, warnings)
+
+        supports_caps = parsed >= MIN_CAPABILITIES_VERSION
+        supports_context = parsed >= MIN_CONTEXT_LENGTH_VERSION
+        if not supports_caps:
+            warnings.append(
+                f"Ollama {raw} is older than 0.6.4, so it cannot report whether a "
+                "model supports tools. Tool use is disabled; plain advice still works. "
+                "Upgrade Ollama from https://ollama.com/download."
+            )
+        elif not supports_context:
+            warnings.append(
+                f"Ollama {raw} is older than 0.10.0, so the loaded context size "
+                "cannot be verified. Everything else works."
+            )
+        return Compatibility(raw, parsed, supports_caps, supports_context, warnings)
 
     def list_models(self) -> list:
         """Names of the models downloaded on this PC."""
@@ -172,8 +247,12 @@ class OllamaClient:
         return any(name in wanted for name in self.list_models())
 
     def show(self, model: str) -> dict:
-        with self._open("POST", "/api/show", {"model": model}, timeout=30.0) as response:
-            return self._read_json(response)
+        # The same model is shown several times per session (tool support,
+        # thinking support, context). Cache the answer for this client only.
+        if model not in self._show_cache:
+            with self._open("POST", "/api/show", {"model": model}, timeout=30.0) as response:
+                self._show_cache[model] = self._read_json(response)
+        return self._show_cache[model]
 
     def supports_thinking_toggle(self, model: str) -> bool:
         """True if the model has a thinking mode that can be switched off.
@@ -221,11 +300,6 @@ class OllamaClient:
         """Free the model's memory now. (The downloaded files stay on disk.)"""
         payload = {"model": model, "keep_alive": 0}
         with self._open("POST", "/api/generate", payload, timeout=30.0) as response:
-            response.read()
-
-    def delete(self, model: str) -> None:
-        """Delete the model's files from disk."""
-        with self._open("DELETE", "/api/delete", {"model": model}, timeout=60.0) as response:
             response.read()
 
     def pull(self, model: str, on_progress=None) -> None:

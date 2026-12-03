@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 from pcaid.ollama_client import (ChatChunk, ChatStats, OllamaClient, OllamaError,
-                                 ToolCall)
+                                 ToolCall, parse_version, version_at_least)
 from fake_ollama import FakeOllama
 
 MESSAGES = [{"role": "user", "content": "hi"}]
@@ -30,8 +30,37 @@ class ClientTests(unittest.TestCase):
 
     # -- simple calls --
     def test_version(self):
-        _, client = self.start()
+        _, client = self.start(version="0.0.test")
         self.assertEqual(client.version(), "0.0.test")
+
+    def test_version_is_parsed_and_compared(self):
+        self.assertEqual(parse_version("0.40.19"), (0, 40, 19))
+        self.assertEqual(parse_version("0.6"), (0, 6, 0))
+        self.assertIsNone(parse_version("unknown"))
+        self.assertTrue(version_at_least("0.6.4", (0, 6, 4)))
+        self.assertFalse(version_at_least("0.6.3", (0, 6, 4)))
+
+    def test_current_ollama_compatibility(self):
+        _, client = self.start()
+        compat = client.check_compatibility()
+        self.assertTrue(compat.supports_capabilities)
+        self.assertTrue(compat.supports_context_length)
+        self.assertTrue(compat.can_use_tools)
+        self.assertEqual(compat.warnings, [])
+
+    def test_old_ollama_disables_tools_with_a_clear_warning(self):
+        _, client = self.start(version="0.5.0")
+        compat = client.check_compatibility()
+        self.assertFalse(compat.supports_capabilities)
+        self.assertFalse(compat.can_use_tools)
+        self.assertTrue(any("0.6.4" in warning for warning in compat.warnings))
+
+    def test_show_is_cached_for_the_session(self):
+        fake, client = self.start()
+        client.supports_tools("qwen3.5:4b")
+        client.supports_tools("qwen3.5:4b")
+        shows = [body for method, path, body in fake.requests if path == "/api/show"]
+        self.assertEqual(len(shows), 1)
 
     def test_has_model_handles_latest_suffix(self):
         _, client = self.start(models=("qwen3.5:4b", "tinyllama:latest"))
@@ -172,12 +201,11 @@ class ClientTests(unittest.TestCase):
         with self.assertRaisesRegex(OllamaError, "no space left"):
             client.pull("qwen3.5:4b")
 
-    def test_delete_removes_the_model(self):
-        fake, client = self.start()
-        self.assertTrue(client.has_model("qwen3.5:4b"))
-        client.delete("qwen3.5:4b")
-        self.assertFalse(client.has_model("qwen3.5:4b"))
-        self.assertEqual(fake.delete_requests(), [{"model": "qwen3.5:4b"}])
+    def test_client_has_no_delete_api(self):
+        # Ollama's model store is shared with the user and other clients.
+        # pcaid must never offer a way to delete from it.
+        _, client = self.start()
+        self.assertFalse(hasattr(client, "delete"))
 
     # -- errors --
     def test_unknown_model_gives_ollamas_message(self):
@@ -212,7 +240,7 @@ class ClientTests(unittest.TestCase):
         dead_proxy = {"HTTP_PROXY": "http://127.0.0.1:9", "http_proxy": "http://127.0.0.1:9"}
         with mock.patch.dict(os.environ, dead_proxy):
             client = OllamaClient(fake.url)
-            self.assertEqual(client.version(), "0.0.test")
+            self.assertEqual(client.version(), "0.40.19")
 
 
 if __name__ == "__main__":

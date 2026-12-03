@@ -35,7 +35,17 @@ from .toolbox import Tool, ToolContext
 # ---------------------------------------------------------------------------
 
 def _run(cmd: list, timeout: int = 20, shell: bool = False):
-    """Return (ok, stdout, stderr). Never raises for a missing command/timeout."""
+    """Return (ok, stdout, stderr). Never raises for a missing command/timeout.
+
+    The command is always a list and is never passed through a shell. This is
+    deliberate: no model-provided text can become shell syntax, and there is no
+    shell metacharacter expansion. `shell=True` is rejected outright so a
+    future caller cannot quietly weaken that rule.
+    """
+    if shell:
+        return False, "", "pcaid runs commands without a shell"
+    if not isinstance(cmd, (list, tuple)) or not cmd:
+        return False, "", "no command to run"
     try:
         result = subprocess.run(
             cmd,
@@ -45,7 +55,9 @@ def _run(cmd: list, timeout: int = 20, shell: bool = False):
             errors="replace",
             timeout=timeout,
             check=False,
-            shell=shell,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            close_fds=True,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return False, "", str(exc)

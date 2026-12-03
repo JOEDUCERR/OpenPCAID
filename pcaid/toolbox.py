@@ -25,8 +25,9 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from .permissions import BLOCKED, READ, WRITE, ChangePreview, PermissionManager
-from .privacy import redact_value, sanitize
+from .permissions import (APPROVAL_REQUIRED, READ_ONLY, ChangePreview,
+                          PermissionManager, normalize_tier)
+from .privacy import redact_value, sanitize, sanitize_structured
 
 MAX_OUTPUT_CHARS = 1500
 
@@ -41,7 +42,7 @@ class Tool:
     description: str
     parameters: dict
     handler: Callable[[dict, "ToolContext"], str]
-    tier: str = READ
+    tier: str = READ_ONLY
     summary: Optional[Callable[[dict], str]] = None
     preview: Optional[Callable[[dict], ChangePreview]] = None
     # Small tiers may be given fewer tools; hidden tools stay out of the spec
@@ -54,7 +55,7 @@ class ToolContext:
     """Everything a tool handler may use. It has no access to the shell."""
     family: str                       # "Windows", "Darwin" or "Linux"
     asker: Optional[Callable[[str, list], str]] = None
-    allow_changes: bool = True
+    allow_changes: bool = False       # read-only unless the user opted in
     show_changes: bool = True
 
 
@@ -66,7 +67,7 @@ class ToolResult:
     display: str                    # what the user sees ("disk space")
     seconds: float = 0.0
     declined: bool = False
-    tier: str = READ
+    tier: str = READ_ONLY
     arguments: dict = field(default_factory=dict)
 
     def error(self, message: str) -> "ToolResult":
@@ -290,26 +291,38 @@ class Toolbox:
             return ToolResult(name, False, "", display).error(str(exc))
 
         display = describe_call(tool, normalized)
-        result = ToolResult(name, True, "", display, tier=tool.tier, arguments=normalized)
-        preview = tool.preview(normalized) if tool.preview else None
-        decision = self.permissions.decide(name, tool.tier, preview)
+        tier = normalize_tier(tool.tier)
+        result = ToolResult(name, True, "", display, tier=tier, arguments=normalized)
+        try:
+            preview = tool.preview(normalized) if tool.preview else None
+        except Exception:
+            preview = None
+        decision = self.permissions.decide(name, tier, preview)
         if not decision.allowed:
-            result.declined = tool.tier == WRITE
+            result.declined = tier == APPROVAL_REQUIRED
             message = decision.reason
-            if tool.tier == WRITE:
-                message = f"the user did not approve this change ({decision.reason}). Do not retry it."
+            if tier == APPROVAL_REQUIRED:
+                message = (f"the user did not approve this change ({decision.reason}). "
+                           "Do not retry it.")
             self._log("tool_refused", tool=name, arguments=redact_value(normalized),
                       reason=decision.reason)
             return result.error(message)
 
-        self._log("tool_start", tool=name, tier=tool.tier,
+        self._log("tool_start", tool=name, tier=tier,
                   arguments=redact_value(normalized))
         started = time.monotonic()
         try:
             output = tool.handler(normalized, self.context)
             if output is None:
                 output = "(no output)"
-            result.content = self._cap(sanitize(str(output)))
+            if isinstance(output, str):
+                text = output
+            else:
+                # A future tool may return a dict/list. Keep its shape but apply
+                # the same privacy rules before the model sees it.
+                text = json.dumps(sanitize_structured(output), ensure_ascii=False,
+                                  sort_keys=True, default=str)
+            result.content = self._cap(sanitize(text))
             result.ok = True
         except KeyboardInterrupt:
             raise

@@ -1,6 +1,7 @@
 """Tests for privacy.sanitize and the session log."""
 
 import getpass
+import os
 import socket
 import tempfile
 import unittest
@@ -8,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from pcaid.logbook import LogBook
-from pcaid.privacy import sanitize
+from pcaid.privacy import sanitize, sanitize_structured
 
 
 class SanitizeTests(unittest.TestCase):
@@ -37,6 +38,40 @@ class SanitizeTests(unittest.TestCase):
     def test_extra_private_values(self):
         self.assertNotIn("MySecretDevice", sanitize("device MySecretDevice", ["MySecretDevice"]))
 
+    def test_windows_and_unc_paths_are_removed(self):
+        text = sanitize(r"open C:\Users\Alice\Desktop\report.txt and \\office\share\team")
+        self.assertNotIn("Alice", text)
+        self.assertNotIn("report.txt", text)
+        self.assertNotIn("office", text)
+        self.assertIn("[home]", text)
+        self.assertIn("[unc]", text)
+
+    def test_ipv6_and_email_are_removed(self):
+        text = sanitize("host fe80::1 and 2001:db8:0:0:0:0:2:1 mail bob@example.com")
+        self.assertNotIn("fe80::1", text)
+        self.assertNotIn("2001:db8", text)
+        self.assertNotIn("bob@example.com", text)
+        self.assertIn("[address]", text)
+        self.assertIn("[email]", text)
+
+    def test_clock_times_are_not_mistaken_for_ipv6(self):
+        self.assertIn("12:30:45", sanitize("the log line was 12:30:45"))
+
+    def test_secrets_are_removed_but_the_key_name_stays(self):
+        text = sanitize("api_key=sk-abc123 password: hunter2 Authorization: Bearer abc.def")
+        self.assertNotIn("sk-abc123", text)
+        self.assertNotIn("hunter2", text)
+        self.assertNotIn("abc.def", text)
+        self.assertIn("api_key=[secret]", text)
+
+    def test_structured_diagnostics_keep_their_shape(self):
+        value = {"tool": "check", "paths": ["/home/alice/x", "ok"],
+                 "token": "api_key=abc"}
+        cleaned = sanitize_structured(value)
+        self.assertIsInstance(cleaned, dict)
+        self.assertEqual(len(cleaned["paths"]), 2)
+        self.assertNotIn("alice", cleaned["paths"][0])
+
     def test_empty_text(self):
         self.assertEqual(sanitize(""), "")
 
@@ -57,6 +92,33 @@ class LogBookTests(unittest.TestCase):
         self.assertIn("check_disk_space", text)
         self.assertNotIn("/home/x", text)  # sanitized
         self.assertIn("tool_start", Path(self.log.json_path).read_text(encoding="utf-8"))
+
+    def test_log_files_are_private_and_content_is_not_written_in_full(self):
+        self.log.event("question", prompt="secret prompt " * 100,
+                       output="raw tool output " * 100)
+        self.log.close()
+        text = Path(self.log.path).read_text(encoding="utf-8")
+        self.assertIn("chars omitted", text)
+        self.assertNotIn("secret prompt", text)
+        self.assertNotIn("raw tool output", text)
+        if hasattr(os, "stat"):
+            mode = Path(self.log.path).stat().st_mode & 0o777
+            self.assertEqual(mode & 0o077, 0)
+
+    def test_old_logs_are_removed_but_other_files_are_kept(self):
+        old = Path(self.tmp.name) / "session-20000101-000000-1.log"
+        old_json = Path(self.tmp.name) / "session-20000101-000000-1.jsonl"
+        keep = Path(self.tmp.name) / "notes.txt"
+        old.write_text("old", encoding="utf-8")
+        old_json.write_text("{}", encoding="utf-8")
+        keep.write_text("keep", encoding="utf-8")
+        os.utime(old, (0, 0))
+        os.utime(old_json, (0, 0))
+        log = LogBook(self.tmp.name, retention_days=1)
+        log.close()
+        self.assertFalse(old.exists())
+        self.assertFalse(old_json.exists())
+        self.assertTrue(keep.exists())
 
     def test_disabled_log_does_nothing(self):
         log = LogBook(self.tmp.name, enabled=False)

@@ -8,6 +8,7 @@ Run from the project root:
 """
 import io
 import platform
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -32,6 +33,22 @@ PS_OUTPUT = """ 120000 firefox
 TASKLIST_OUTPUT = '''"chrome.exe","1234","Console","1","250,000 K"
 "explorer.exe","2345","Console","1","80,000 K"
 '''
+
+
+class CommandSafetyTests(unittest.TestCase):
+    def test_shell_true_is_refused(self):
+        ok, out, err = checks._run(["echo", "hi"], shell=True)
+        self.assertFalse(ok)
+        self.assertIn("without a shell", err)
+
+    def test_run_never_uses_a_shell_and_closes_stdin(self):
+        completed = mock.Mock(returncode=0, stdout="ok", stderr="")
+        with mock.patch("pcaid.checks.subprocess.run", return_value=completed) as run:
+            self.assertEqual(checks._run(["echo", "hi"]), (True, "ok", ""))
+        kwargs = run.call_args.kwargs
+        self.assertFalse(kwargs["shell"])
+        self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertTrue(kwargs["close_fds"])
 
 
 class ParserTests(unittest.TestCase):

@@ -4,18 +4,19 @@ Local, private PC troubleshooting from one terminal command.
 
 `pcaid` profiles the PC, picks a small AI model that fits the hardware, runs the
 model **on the PC itself**, lets it call a fixed set of read-only checks, and
-guides the user through a fix. When the session ends it unloads the model,
-removes the downloaded files (unless `--keep`) and leaves a readable log.
+guides the user through a fix. The model is cached on disk after the first
+download and is left loaded by default, because Ollama shares its model store
+and memory with other clients. Every session leaves a readable log.
 
 Nothing the user types is sent anywhere. Apart from the model download and the
 profiler's optional reachability probe, the only outbound calls are the three
 small connection/DNS tests in the `check_network` tool; no data is sent.
 
-> Status: complete prototype (steps 1-9 of `PROJECT.md`). The first real
-> end-to-end run on Linux succeeded: it downloaded a mid-sized model, used the
-> read-only checks to find that a model process was using memory, and Ctrl+C
-> unloaded and removed the model. Windows and macOS still need real-hardware
-> runs. See [Status and limitations](#status-and-limitations).
+> Status: Phase 1 technical hardening complete (2026-12-03). Automated tests
+> pass on Linux/Python 3.14; real Windows, macOS, NVIDIA and AMD/Intel hardware
+> validation is **not tested** and is listed with exact commands in
+> [docs/PHASE1_VALIDATION.md](docs/PHASE1_VALIDATION.md). See
+> [Status and limitations](#status-and-limitations).
 >
 > For a plain-language explanation of every feature, check, failure path and
 > model-selection rule, read [explanation.md](explanation.md).
@@ -24,8 +25,10 @@ small connection/DNS tests in the `check_network` tool; no data is sent.
 
 ## Requirements
 
-- Python **3.9 or newer** (3.10+ recommended).
-- [Ollama](https://ollama.com/download) installed and running on the same PC.
+- Python **3.12 or newer** (stable release; 3.12, 3.13 and 3.14 are the
+  supported targets).
+- [Ollama](https://ollama.com/download) 0.6.4 or newer installed and running on
+  the same PC. pcaid warns and falls back to advice-only on older versions.
 - Disk space for the model: about 1.0 GB (tiny) to 6.6 GB (large).
 - No Python packages. The program uses the standard library only.
 
@@ -87,14 +90,16 @@ pcaid "my laptop has been very slow since yesterday"
 The first run:
 
 1. prints a short profile of the PC (OS, CPU, RAM, GPU, disk, package managers),
-2. chooses a model tier and explains why,
-3. downloads the model if it is missing (one time; this can take a while),
+2. estimates the memory each tier needs and explains why it chose one,
+3. downloads the model if it is missing (one time; it is then cached),
 4. loads it into memory,
 5. asks the model to look at the problem using read-only checks,
-6. asks before anything is changed,
-7. unloads the model and removes the downloaded files on exit.
+6. asks before anything is changed (only with `--allow-changes`),
+7. leaves the model on disk, and leaves it loaded unless `--unload` is given
+   and no other pcaid session is using it.
 
-If the model was already on the PC before the run, it is **not** deleted.
+pcaid never deletes an Ollama model. The model store is shared with the user,
+the Ollama app and any other client.
 
 ### Examples
 
@@ -106,7 +111,8 @@ pcaid --model qwen3.5:2b "printer offline" # skip the selector
 pcaid --no-tools "how do I free disk space?"   # plain advice, no PC access
 pcaid --no-changes "disk is full"          # read-only checks, no change tools
 pcaid --show-tool-output "why is it slow?" # print the raw check output
-pcaid --keep "check my network"            # keep the model on disk afterwards
+pcaid --allow-changes "disk is full"       # offer changes, each still needs approval
+pcaid --unload "check my network"          # free the model from memory afterwards
 pcaid --explain "wifi drops"               # show the full selection reasoning
 ```
 
@@ -119,16 +125,19 @@ pcaid --explain "wifi drops"               # show the full selection reasoning
 | `--ctx N` | context window in tokens (default 8192) |
 | `--think on\|off` | let a model that supports it reason first (default off) |
 | `--no-tools` | plain chat; the model cannot look at the PC |
-| `--no-changes` | read-only checks; change tools are not offered |
+| `--allow-changes` | offer change tools; each change still needs an explicit yes |
+| `--no-changes` | read-only checks; this always wins, even with `--allow-changes` |
 | `--show-tool-output` | print what each check returned |
 | `--no-stats` | hide the speed/context line |
-| `--keep-loaded` | leave the model in memory on exit |
-| `--keep` | leave the model files on disk on exit |
+| `--unload` | free the model from memory on exit, unless another pcaid session uses it |
+| `--keep-loaded` | deprecated: the model is left loaded by default |
+| `--keep` | deprecated: downloaded models are always kept in Ollama's cache |
 | `--no-download` | do not download; explain what is missing |
 | `--max-tools N` | maximum tool calls per question (default 6) |
 | `--ollama-url URL` | local Ollama address (default `http://127.0.0.1:11434`) |
 | `--log-dir DIR` | where to write session logs (default `~/.pcaid/logs`) |
-| `--state-dir DIR` | crash-cleanup marker folder (default `~/.pcaid/state`) |
+| `--log-retention-days N` | delete pcaid session logs older than N days (default 30) |
+| `--state-dir DIR` | session-registry folder (default `~/.pcaid/state`) |
 | `--no-log` | do not write a session log |
 | `--plain` | no colours |
 | `--explain` | show all model-selection reasons |
@@ -176,10 +185,17 @@ arguments.
 | `clear_temp_files(days, max_mb)` | deletes old user temp files | cannot be restored |
 | `restart_print_spooler` | restarts the printing service | restarts with defaults |
 
-Before a change runs, the user sees the exact action, what it affects, and how
-to undo it. `--no-changes` removes change tools entirely. Destructive actions
-(formatting disks, deleting system files, editing the registry) are not
+Before a change runs, the user sees the exact action, the scope, what it
+affects, and how to undo it. The default is **read-only**: change tools are only
+offered with `--allow-changes`, and `--no-changes` always wins. Destructive
+actions (formatting disks, deleting system files, editing the registry) are not
 implemented at all and are marked `blocked` in the permission layer.
+
+Permission classes belong to the application, not to the model tier. All four
+tiers get the same treatment. There is a fourth class, `privileged`, for steps
+that need administrator/root rights: pcaid refuses those and never calls
+`sudo`, UAC, `runas` or any broad privileged helper. The user is told what to
+run manually if they understand it.
 
 ### Safety rules
 
@@ -188,8 +204,9 @@ implemented at all and are marked `blocked` in the permission layer.
 - Nothing from the model is pasted into a shell as free text.
 - A tool failure becomes an `Error: ...` result for the model; it never crashes
   the chat.
-- Results are sanitized (host name, user name, home folder, IP/MAC removed) and
-  capped at 1,500 characters.
+- Results are sanitized (host name, user name, home folder, Windows/macOS/UNC
+  paths, IPv4/IPv6, MAC, e-mail and obvious secrets removed) and capped at
+  1,500 characters. Structured results are sanitized recursively.
 - Tool output is data, not instructions. The system prompt says so explicitly.
 - At most 6 tool calls per question; then the tool list is withheld so the model
   must answer.
@@ -205,8 +222,10 @@ implemented at all and are marked `blocked` in the permission layer.
 - The profiler collects no host name, user name, serial number, IP/MAC address,
   or file path.
 - Logs contain tool names, arguments, sizes, timings and permission decisions,
-  sanitized. They do not contain full tool results. Logs stay in
-  `~/.pcaid/logs` unless `--log-dir` changes it.
+  sanitized. Prompts, full tool results and raw model output are never written
+  in full; long fields are truncated. Log files are created with owner-only
+  permissions (`0600`) in an owner-only folder (`0700`), and old pcaid session
+  logs are removed after 30 days by default (`--log-retention-days`).
 - The only outbound connections are in `check_network`: TCP to `1.1.1.1:443`,
   DNS for `example.com`, and TCP to `example.com:443`. No payload is sent.
 
@@ -225,7 +244,7 @@ profile the PC  ->  pick a model  ->  ensure it is downloaded  ->  load it
                                                                      |
   answer -> stream to terminal -> keep whole turn -> trim oldest turn
                                                                      |
-  exit -> unload -> delete model (unless --keep) -> clear crash marker
+  exit -> leave the cached model on disk -> optionally unload -> unregister session
 ```
 
 - **Context:** `num_ctx` is always sent explicitly (default 8192). The
@@ -233,11 +252,18 @@ profile the PC  ->  pick a model  ->  ensure it is downloaded  ->  load it
   answer. Oldest whole turns are dropped first. If the first turn (the original
   problem) is dropped, the problem is added to the system prompt so it is never
   lost.
-- **Crash safety:** a marker in `~/.pcaid/state` records whether this run
-  downloaded the model. If the program is killed, the next run removes that
-  model. A model that was already on the PC is never removed by the sweep.
+- **Caching and sharing:** models are cached on disk and never deleted by
+  pcaid, because Ollama's model store is shared with the user, the Ollama app
+  and any other client. `~/.pcaid/state/sessions.json` records live pcaid
+  sessions under an OS advisory lock. A stale record from a crashed process is
+  removed; the model is left alone. The old `active.json` marker is removed
+  without deleting anything.
+- **Optional unload:** `--unload` frees the model from memory on exit. It is
+  skipped if another live pcaid session is using the same model, because Ollama
+  serves one copy to every client.
 - **Logs:** each session writes `session-<date>-<time>.log` (readable) and
-  `.jsonl` (machine-readable) to `~/.pcaid/logs`.
+  `.jsonl` (machine-readable) to `~/.pcaid/logs`, with owner-only permissions
+  and a default 30-day retention.
 
 ---
 
@@ -249,24 +275,30 @@ python -m unittest discover -s tests -v
 
 The suite uses a fake Ollama server, canned command output, and temporary
 folders. It does not need Ollama, a model, or internet. It currently has
-**211 tests** and runs in about two seconds.
+**249 tests** and runs in about two seconds.
 
 What is covered:
 
-- profiler summary wording and parsers,
-- selector rules and model tiers,
-- Ollama client: streaming, thinking, tool calls, pull, delete, privacy guards,
+- profiler summary wording, parsers, cgroup limits and NVIDIA free VRAM,
+- selector rules, memory estimates, context sizes and the three outcomes,
+- Ollama client: streaming, thinking, tool calls, pull, unload, version
+  compatibility, `tool_name` contract, privacy guards,
 - session: history, whole-turn trimming, original-problem note, tool loop,
   tool limit, invalid arguments, oversized tool results, `ask_user`,
-- toolbox: schema validation, output cap, error containment, permission gate,
+- toolbox: schema validation, structured sanitization, output cap, error
+  containment, permission gate,
 - checks: `df`, `ps`, `tasklist`, memory, startup entries, error log, network,
-  uptime, `ask_user`,
-- actions: DNS flush, temp cleanup in a temp folder, print service, previews,
-- permissions: read/write/blocked, yes/no, EOF means no,
-- runtime: download, unload, delete, `--keep`, orphan sweep,
-- chat end-to-end: setup, download/removal, checks, menus, change approval and
-  refusal, `--no-tools`, `--no-changes`, missing Ollama, too-long input,
-- UI menus and logbook sanitization.
+  uptime, `ask_user`, no-shell execution,
+- actions: DNS flush, TOCTOU-safe temp cleanup in a temp folder, print service,
+  previews, symlink and temp-root protection,
+- permissions: read-only default, approval, privileged refusal, blocked,
+  yes/no, EOF means no,
+- runtime: persistent download cache, no deletion, `--unload`, shared-use
+  skipping, locked session registry, legacy-marker cleanup,
+- chat end-to-end: setup, caching, checks, menus, change approval and refusal,
+  `--no-tools`, read-only default, `--no-changes` precedence, missing Ollama,
+  too-long input,
+- UI menus and logbook sanitization, private permissions and retention.
 
 One test runs a real disk check on the machine running the tests. Everything
 else is fake or canned.
@@ -303,32 +335,46 @@ the transcripts; the checks are a first filter, not a grade.
 
 ## Status and limitations
 
-**Validated on real hardware (Linux, 2026-12-03):**
+**Validated on real hardware (Linux, 2026-11/12; earlier prototype):**
 
 - A real model was downloaded through Ollama, loaded, and used to call the
-  read-only checks. It identified a model process using memory as a likely cause
-  of the slowdown.
-- Ctrl+C at the prompt unloaded the model and removed the downloaded files.
+  read-only checks on an Arch Linux desktop. It identified a model process
+  using memory as a likely cause of the slowdown.
 - The Linux read-only checks ran against the real PC.
+- That run predates the Phase 1 lifecycle change: the prototype used to unload
+  and delete the model on exit. The current build deliberately keeps the cached
+  model and leaves it loaded unless `--unload` is given.
+
+**Phase 1 validation status:**
+
+- Automated: **249 tests pass** on Linux with Python 3.14.10. See
+  [docs/PHASE1_VALIDATION.md](docs/PHASE1_VALIDATION.md).
+- Python 3.12, 3.13 and 3.15 were **not available locally** and are **not
+  tested**.
+- Real Windows 11, macOS, NVIDIA, AMD and Intel hardware validation is
+  **not tested / blocked** in this environment. The exact commands to run it
+  are in `docs/PHASE1_VALIDATION.md`.
+- The local Ollama 0.40.19 server was reachable, but its model store was empty,
+  so real-model integration was **not tested** in this phase.
 
 **Still waiting for a real-world check:**
 
 - Windows and macOS. Their command output parsers are tested with canned data,
   but they need a real Windows 11 laptop and a Mac.
 - Tool-calling quality of the 2B and 0.8B tiers, and whether `ask_user` is used
-  well in a real conversation. The first successful run used the mid-sized tier.
-- Real model download/unload/delete on Windows and macOS.
+  well in a real conversation.
+- Real model download/unload behavior on Windows and macOS.
 - The 28-case evaluation set has not yet been run as a batch against a real
   model.
-- Whether `tool_name` on `tool` messages is accepted by every Ollama version. It
-  follows Ollama's guides but is not in the published OpenAPI spec. If a version
-  rejects it, remove that field in `session.py`.
+- Whether `tool_name` on `tool` messages is accepted by every Ollama version.
+  The fake server checks the shape, but only real Ollama versions can confirm
+  it. pcaid requires Ollama 0.6.4+ for capability reporting.
 
 **Known limitations:**
 
 - No automatic Ollama install or start; the program explains what to do.
 - No code signing yet. Windows SmartScreen and macOS Gatekeeper will warn.
-- Python is still required. Step 8 packaging must remove that.
+- Python is still required.
 - AMD/Intel GPUs are not used for acceleration.
 - Windows has no CPU load figure (no load average).
 - `check_recent_errors` may be refused for a normal Linux user; macOS `log show`
@@ -338,8 +384,9 @@ the transcripts; the checks are a first filter, not a grade.
 - Tool output can contain text that tries to steer the model (prompt injection).
   All tools are read-only or user-approved, which limits the damage, but this
   needs care before adding more change tools.
-- Model tiers, RAM/VRAM/thread thresholds and the 6-call limit are first
-  guesses. Tune them with the speed numbers printed after each answer.
+- Model memory estimates and the 6-call limit are conservative first guesses.
+  Tune them with the speed numbers printed after each answer and real hardware
+  measurements.
 - `models.json` and Qwen3.5 licensing must be confirmed before distribution.
 
 ---
@@ -350,25 +397,26 @@ the transcripts; the checks are a first filter, not a grade.
 PROJECT.md              design, decisions, status and log
 README.md               quick start
 explanation.md          plain-language guide to every feature and check
+docs/PHASE1_VALIDATION.md  Phase 1 test matrix and hardware-validation commands
 pyproject.toml          optional pip install
 pcaid/
   __main__.py           python -m pcaid
   chat.py               setup + terminal chat loop
   profiler.py           hardware/software profile
-  selector.py           model choice from the profile
-  models.json           model tiers and thresholds
-  ollama_client.py      local Ollama API (chat, tools, pull, delete)
+  selector.py           model choice and memory estimate
+  models.json           model tiers and estimator metadata
+  ollama_client.py      local Ollama API (chat, tools, pull, unload, compatibility)
   prompts.py            system prompt variants
   session.py            history, context budget, tool loop
-  toolbox.py            tool specs, validation, output cap
+  toolbox.py            tool specs, validation, sanitizing, output cap
   checks.py             read-only checks + ask_user
   actions.py            permission-gated changes
-  permissions.py        read/write/blocked policy
-  runtime.py            download, unload, delete, crash cleanup
-  logbook.py            readable + JSONL session log
-  privacy.py            sanitize personal data
+  permissions.py        read-only / approval / privileged / blocked policy
+  runtime.py            persistent cache, unload policy, locked session registry
+  logbook.py            readable + JSONL session log, permissions and retention
+  privacy.py            sanitize personal data and secrets
   ui.py                 plain terminal menu/confirm helpers
-tests/                  211 tests + fake Ollama
+tests/                  249 tests + fake Ollama
 evals/                  realistic issues + runner
 install/                Linux/macOS and Windows installers
 ```

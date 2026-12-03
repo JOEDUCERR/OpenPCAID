@@ -70,8 +70,8 @@ class SetupTests(ChatTestCase):
         self.assertEqual(len(fake.preload_requests()), 1)
         self.assertEqual(requests[0]["options"]["num_ctx"], 8192)
         self.assertIs(requests[0]["think"], False)
-        self.assertEqual(len(fake.unload_requests()), 1)
-        self.assertIn("Model unloaded", text)
+        self.assertEqual(fake.unload_requests(), [])
+        self.assertEqual(fake.delete_requests(), [])
         self.assertTrue(Path(self.log_dir).exists())
 
     def test_the_pc_profile_reaches_the_model_as_system_context(self):
@@ -89,10 +89,15 @@ class SetupTests(ChatTestCase):
         self.assertIn("could not load the model", text)
         self.assertIn("not enough memory", text)
 
-    def test_keep_loaded_skips_the_unload(self):
+    def test_keep_loaded_is_the_default(self):
         fake = self.start()
         self.run_chat(fake, ["--keep-loaded", "slow"], ["/exit"])
         self.assertEqual(fake.unload_requests(), [])
+
+    def test_unload_flag_frees_memory_on_exit(self):
+        fake = self.start()
+        self.run_chat(fake, ["--unload", "slow"], ["/exit"])
+        self.assertEqual(len(fake.unload_requests()), 1)
 
     def test_model_flag_skips_the_selector(self):
         fake = self.start(models=("tinyllama:latest",))
@@ -100,14 +105,22 @@ class SetupTests(ChatTestCase):
         self.assertEqual(code, 0)
         self.assertIn("chosen with --model", text)
 
-    def test_missing_model_is_downloaded_and_removed_again(self):
+    def test_model_flag_is_preflighted_against_memory(self):
+        fake = self.start()
+        code, text = self.run_chat(fake, ["--model", "qwen3.5:9b", "slow"], [])
+        self.assertEqual(code, 1)
+        self.assertIn("cannot run on this PC", text)
+        self.assertEqual(fake.chat_requests(), [])
+
+    def test_missing_model_is_downloaded_and_cached(self):
         fake = self.start(models=())
         code, text = self.run_chat(fake, ["slow"], ["/exit"])
         self.assertEqual(code, 0)
         self.assertEqual(fake.pull_requests()[0]["model"], "qwen3.5:4b")
         self.assertIn("Downloading qwen3.5:4b", text)
-        self.assertIn("removed from disk", text)
-        self.assertFalse(fake.models)
+        self.assertIn("kept for next time", text)
+        self.assertIn("qwen3.5:4b", fake.models)
+        self.assertEqual(fake.delete_requests(), [])
 
     def test_keep_leaves_a_downloaded_model_on_disk(self):
         fake = self.start(models=())
@@ -218,7 +231,8 @@ class ToolChatTests(ChatTestCase):
             {"tool_calls": [{"name": "flush_dns_cache", "arguments": {}}]},
             {"content": "The cache was cleared."},
         ])
-        code, text = self.run_chat(fake, ["web", "pages", "fail"], ["y", "/exit"])
+        code, text = self.run_chat(fake, ["--allow-changes", "web", "pages", "fail"],
+                                   ["y", "/exit"])
         self.assertEqual(code, 0)
         self.assertIn("The assistant wants to change this PC", text)
         self.assertIn("Undo:", text)
@@ -230,21 +244,29 @@ class ToolChatTests(ChatTestCase):
             {"tool_calls": [{"name": "flush_dns_cache", "arguments": {}}]},
             {"content": "I did not change anything."},
         ])
-        code, text = self.run_chat(fake, ["web"], ["n", "/exit"])
+        code, text = self.run_chat(fake, ["--allow-changes", "web"], ["n", "/exit"])
         self.assertEqual(code, 0)
         self.assertIn("the change was not approved", text)
         result = fake.chat_requests()[1]["messages"][-1]
         self.assertIn("did not approve", result["content"])
 
-    def test_no_changes_keeps_change_tools_out(self):
+    def test_read_only_is_the_default(self):
         fake = self.start(script=[{"content": "I can only look."}])
-        _, text = self.run_chat(fake, ["--no-changes", "disk"], ["/exit"])
-        self.assertIn("read-only checks only", text)
+        _, text = self.run_chat(fake, ["disk"], ["/exit"])
+        self.assertIn("read-only", text)
         names = [tool["function"]["name"] for tool in fake.chat_requests()[0]["tools"]]
         self.assertIn("check_disk_space", names)
         self.assertNotIn("flush_dns_cache", names)
         self.assertIn("cannot change this PC",
                       fake.chat_requests()[0]["messages"][0]["content"])
+
+    def test_no_changes_wins_even_with_allow_changes(self):
+        fake = self.start(script=[{"content": "I can only look."}])
+        _, text = self.run_chat(fake, ["--no-changes", "--allow-changes", "disk"],
+                                ["/exit"])
+        self.assertIn("read-only", text)
+        names = [tool["function"]["name"] for tool in fake.chat_requests()[0]["tools"]]
+        self.assertNotIn("flush_dns_cache", names)
 
     def test_no_tools_gives_the_plain_prompt(self):
         fake = self.start(script=[{"content": "Run this command."}])

@@ -28,11 +28,39 @@ _IPV4 = re.compile(
     r"(?![\d.])"
 )
 _MAC = re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:])")
-# A home-directory path: /home/name, /Users/name, C:\Users\name
+# IPv6, including compressed forms. Requiring at least three colons (or a
+# compressed "::") keeps clock times such as 12:30:45 out of the match.
+_IPV6 = re.compile(
+    r"(?<![:0-9A-Fa-f])"
+    r"(?:"
+    r"(?:[0-9A-Fa-f]{1,4}:){3,7}[0-9A-Fa-f]{1,4}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,7}:[0-9A-Fa-f]{1,4}"
+    r"|:(?::[0-9A-Fa-f]{1,4}){1,7}"
+    r"|::1"
+    r")"
+    r"(?:%[0-9A-Za-z_.-]+)?"
+    r"(?![:0-9A-Fa-f])"
+)
+# A home-directory path: /home/name, /Users/name, C:\Users\name,
+# C:\Documents and Settings\name, and the rest of that path.
 _HOME_PATH = re.compile(
-    r"(?:[A-Za-z]:\\Users\\[^\\\s]+|/home/[^/\s]+|/Users/[^/\s]+)",
+    r"(?:[A-Za-z]:\\(?:Users|Documents and Settings)\\[^\\\s]+[^ \t\r\n\"']*"
+    r"|/home/[^/\s]+[^ \t\r\n\"']*"
+    r"|/Users/[^/\s]+[^ \t\r\n\"']*)",
     re.IGNORECASE,
 )
+# A UNC share (\\server\share\...). The server name is often a person or a
+# company, so the whole path is replaced.
+_UNC_PATH = re.compile(r"\\\\[^\\\s\"']+\\[^\\\s\"']+(?:\\[^ \t\r\n\"']*)*")
+_EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+(?![\w-])")
+# key=value / key: value secrets. Keep the key so logs remain readable.
+_SECRET = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|"
+    r"client[_-]?secret|password|passwd|secret)"
+    r"(\s*[:=]\s*)"
+    r"(\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+)
+_BEARER = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
 
 
 def _names() -> Iterable[str]:
@@ -85,10 +113,34 @@ def sanitize(text: str, extra: Iterable[str] = ()) -> str:
     for value in _names():
         cleaned = re.sub(re.escape(value), "[private]", cleaned, flags=re.IGNORECASE)
 
+    cleaned = _SECRET.sub(lambda m: m.group(1) + m.group(2) + "[secret]", cleaned)
+    cleaned = _BEARER.sub("Bearer [secret]", cleaned)
+    cleaned = _UNC_PATH.sub("[unc]", cleaned)
     cleaned = _HOME_PATH.sub("[home]", cleaned)
     cleaned = _MAC.sub("[mac]", cleaned)
+    cleaned = _IPV6.sub("[address]", cleaned)
     cleaned = _IPV4.sub("[address]", cleaned)
+    cleaned = _EMAIL.sub("[email]", cleaned)
     return cleaned
+
+
+def sanitize_structured(value, depth: int = 0):
+    """Sanitize a JSON-like diagnostic before it reaches the model or a log.
+
+    Tool results are usually strings; profiles and arguments are dicts. This
+    keeps the shape (so the model can still reason about it) while applying the
+    same string rules everywhere.
+    """
+    if depth > 8:
+        return "[deep]"
+    if isinstance(value, str):
+        return sanitize(value)
+    if isinstance(value, dict):
+        return {str(key): sanitize_structured(item, depth + 1)
+                for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize_structured(item, depth + 1) for item in value]
+    return value
 
 
 def redact_value(value, depth: int = 0):

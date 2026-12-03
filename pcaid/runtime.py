@@ -1,27 +1,39 @@
 """
-runtime.py - model lifecycle: download, unload, remove, and crash cleanup.
+runtime.py - model lifecycle: persistent cache, shared use and session state.
 
-PROJECT.md, step 7:
-  * Download the chosen model if it is not on this PC.
-  * Remove it from disk when the session ends, unless --keep is given.
-  * If the program crashes or is killed, leave a small marker; the next run
-    notices the stale marker and removes the model that session downloaded.
-  * Never delete a model that was already on the PC before this run.
-  * Unload the model from memory on exit (unless --keep-loaded).
+Policy (Phase 1):
+  * Models are cached on disk. pcaid downloads a missing model once and then
+    leaves it there. It never deletes an Ollama model, because Ollama's model
+    store is shared with the user, the Ollama app and any other client.
+  * The model is left loaded in memory by default. Unloading is opt-in
+    (--unload) and is skipped when another pcaid session is still using the
+    same model, because Ollama serves one copy of a model to every client.
+  * Session state is kept in a small JSON registry under ~/.pcaid/state (or
+    --state-dir). Updates are protected by an OS advisory lock (flock on
+    POSIX, msvcrt.locking on Windows), so two pcaid processes cannot corrupt
+    it. A stale record from a crashed process is removed; no model is touched.
+  * Nothing personal is written: only a random session id, the model tag, the
+    PID and a timestamp.
 
-The marker is a JSON file in ~/.pcaid/state (or --state-dir). It contains only
-the model tag, a PID and a timestamp, never personal data.
+The old --keep flag is accepted for compatibility and is now the default.
+The old --keep-loaded flag is also accepted; keeping the model loaded is now
+the default, and --unload is the explicit opposite.
 """
 from __future__ import annotations
 
 import json
 import os
 import time
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
 from .ollama_client import OllamaError
+
+REGISTRY_NAME = "sessions.json"
+LEGACY_MARKER_NAME = "active.json"
 
 
 def _pid_alive(pid: int) -> bool:
@@ -63,11 +75,54 @@ def _default_state_dir() -> Path:
     return Path.home() / ".pcaid" / "state"
 
 
+@contextmanager
+def _advisory_lock(path: Path):
+    """Hold an OS advisory lock for the duration of the block.
+
+    This is a lock, not a claim that the data is private: its purpose is to
+    make read-modify-write of the registry atomic across processes. If the
+    platform refuses the lock, the operation still proceeds under a best-effort
+    local lock; losing a stale-session cleanup is not worth stopping a chat.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a+b")
+    locked = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            locked = True
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            locked = True
+        yield
+    finally:
+        try:
+            if locked:
+                if os.name == "nt":
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        handle.close()
+
+
 @dataclass
 class Lifecycle:
     client: object
-    keep_model: bool = False          # --keep: leave the downloaded files on disk
-    keep_loaded: bool = False         # --keep-loaded: leave the model in memory
+    unload: bool = False              # --unload: explicitly free memory
+    keep_model: bool = True           # deprecated: models are always kept
+    keep_loaded: Optional[bool] = None  # deprecated: loaded is the default
     state_dir: Optional[str] = None
     log: object = None
     out: Callable[[str], None] = print
@@ -75,9 +130,12 @@ class Lifecycle:
 
     def __post_init__(self):
         self._dir = Path(self.state_dir).expanduser() if self.state_dir else _default_state_dir()
-        self._marker = self._dir / "active.json"
+        self._registry = self._dir / REGISTRY_NAME
+        self._legacy_marker = self._dir / LEGACY_MARKER_NAME
+        self.session_id: Optional[str] = None
+        self._tag: Optional[str] = None
 
-    # -- marker handling ----------------------------------------------------
+    # -- logging ------------------------------------------------------------
 
     def _record(self, kind: str, **fields) -> None:
         if self.log is not None:
@@ -86,59 +144,128 @@ class Lifecycle:
             except Exception:
                 pass
 
-    def _write_marker(self, tag: str, downloaded: bool) -> None:
+    # -- registry -----------------------------------------------------------
+
+    def _read_registry(self) -> dict:
+        try:
+            raw = self._registry.read_text(encoding="utf-8")
+            data = json.loads(raw)
+        except (OSError, ValueError):
+            return {"sessions": {}}
+        if not isinstance(data, dict) or not isinstance(data.get("sessions"), dict):
+            return {"sessions": {}}
+        return data
+
+    def _write_registry(self, data: dict) -> None:
         try:
             self._dir.mkdir(parents=True, exist_ok=True)
-            payload = {
-                "tag": tag,
-                "downloaded": bool(downloaded),
-                "pid": os.getpid(),
-                "started": time.time(),
-            }
-            temporary = self._marker.with_suffix(".tmp")
-            temporary.write_text(json.dumps(payload), encoding="utf-8")
-            temporary.replace(self._marker)
+            temporary = self._registry.with_suffix(".tmp")
+            temporary.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
+            os.replace(temporary, self._registry)
         except OSError:
-            pass  # cleanup is best effort; it must not stop the session
+            pass  # cleanup/state is best effort; it must not stop the session
 
-    def _clear_marker(self) -> None:
+    def _update_registry(self, mutate: Callable[[dict], None]) -> dict:
+        data = {"sessions": {}}
         try:
-            self._marker.unlink()
+            with _advisory_lock(self._dir / "registry.lock"):
+                data = self._read_registry()
+                mutate(data)
+                self._write_registry(data)
         except OSError:
+            # State directory unavailable: the session still works, it just
+            # cannot tell other pcaid processes that it is using a model.
             pass
+        return data
+
+    def _register(self, tag: str) -> None:
+        if self.session_id is not None:
+            return
+        self.session_id = f"{os.getpid()}-{int(time.time())}-{uuid.uuid4().hex[:12]}"
+        self._tag = tag
+        entry = {
+            "tag": tag,
+            "pid": os.getpid(),
+            "started": time.time(),
+        }
+
+        def mutate(data: dict) -> None:
+            data["sessions"][self.session_id] = entry
+            # Opportunistically drop records whose process is gone. This is
+            # state cleanup only: it never deletes a model or unloads one.
+            stale = [key for key, value in data["sessions"].items()
+                     if key != self.session_id and not _pid_alive(int(value.get("pid") or 0))]
+            for key in stale:
+                data["sessions"].pop(key, None)
+
+        self._update_registry(mutate)
+        self._record("session_registered", tag=tag)
+
+    def _unregister(self) -> None:
+        if self.session_id is None:
+            return
+        session_id = self.session_id
+
+        def mutate(data: dict) -> None:
+            data["sessions"].pop(session_id, None)
+
+        self._update_registry(mutate)
+        self.session_id = None
+
+    def _live_sessions(self, tag: str) -> list:
+        data = {"sessions": {}}
+        try:
+            with _advisory_lock(self._dir / "registry.lock"):
+                data = self._read_registry()
+        except OSError:
+            return []
+        return [
+            value for key, value in data.get("sessions", {}).items()
+            if key != self.session_id
+            and value.get("tag") == tag
+            and _pid_alive(int(value.get("pid") or 0))
+        ]
+
+    def in_use(self, tag: str) -> bool:
+        """True if another live pcaid session is using this model."""
+        return bool(self._live_sessions(tag))
+
+    # -- legacy marker ------------------------------------------------------
+
+    def _clear_legacy_marker(self) -> bool:
+        try:
+            self._legacy_marker.unlink()
+            return True
+        except OSError:
+            return False
 
     def sweep_orphans(self) -> list:
-        """Remove a model left behind by a crashed session. Returns messages."""
+        """Clean stale session records. Never deletes or unloads a model."""
         messages = []
-        try:
-            raw = self._marker.read_text(encoding="utf-8")
-        except OSError:
-            return messages
-        try:
-            data = json.loads(raw)
-        except ValueError:
-            self._clear_marker()
-            return messages
+        stale_count = 0
 
-        tag = data.get("tag")
-        downloaded = bool(data.get("downloaded"))
-        pid = int(data.get("pid") or 0)
-        # A live process may still be using the model. Leave its marker alone,
-        # however old it is: deleting a model out from under a running session
-        # is worse than cleaning up on the next run. If the PID was reused by
-        # an unrelated process, cleanup is simply delayed.
-        if tag and _pid_alive(pid):
-            return messages
+        def mutate(data: dict) -> None:
+            nonlocal stale_count
+            for key, value in list(data["sessions"].items()):
+                if not _pid_alive(int(value.get("pid") or 0)):
+                    data["sessions"].pop(key, None)
+                    stale_count += 1
 
-        if tag and downloaded:
-            try:
-                if self.client.has_model(tag):
-                    self.client.delete(tag)
-                    messages.append(f"Removed {tag}, left behind by an interrupted session.")
-                    self._record("orphan_removed", tag=tag)
-            except OllamaError as exc:
-                messages.append(f"Could not remove {tag} from an interrupted session: {exc}")
-        self._clear_marker()
+        if self._registry.exists():
+            self._update_registry(mutate)
+
+        if self._clear_legacy_marker():
+            messages.append(
+                "Removed the old crash-cleanup marker. Cached models are kept; "
+                "nothing was deleted."
+            )
+            self._record("legacy_marker_cleared")
+        if stale_count:
+            messages.append(
+                f"Cleared {stale_count} stale session record(s) from an interrupted run. "
+                "Cached models were left alone."
+            )
+            self._record("stale_sessions_cleared", count=stale_count)
         return messages
 
     # -- download -----------------------------------------------------------
@@ -161,9 +288,12 @@ class Lifecycle:
 
     def prepare(self, tag: str, expected_gb: Optional[float] = None,
                 allow_download: bool = True) -> bool:
-        """Make sure the model exists. Returns True if this run downloaded it."""
+        """Make sure the model exists. Returns True if this run downloaded it.
+
+        The model is cached persistently. `prepare` never removes it.
+        """
         if self.client.has_model(tag):
-            self._write_marker(tag, downloaded=False)
+            self._register(tag)
             self._record("model_present", tag=tag)
             return False
         if not allow_download:
@@ -172,12 +302,11 @@ class Lifecycle:
             )
 
         size = f" (about {expected_gb:.1f} GB)" if expected_gb else ""
-        self.out(f"Downloading {tag}{size}. This happens once and can take a while...")
+        self.out(f"Downloading {tag}{size}. This happens once and it is kept for next time...")
         self._record("model_download_start", tag=tag)
         try:
             self.client.pull(tag, on_progress=self._show_progress)
         except OllamaError as exc:
-            self._clear_marker()
             self._record("model_download_failed", tag=tag, error=str(exc))
             raise OllamaError(
                 f"Could not download {tag}: {exc}\n"
@@ -185,38 +314,37 @@ class Lifecycle:
                 "internet first."
             ) from exc
         if not self.client.has_model(tag):
-            self._clear_marker()
             raise OllamaError(f"The download of {tag} finished, but Ollama does not list it.")
-        self._write_marker(tag, downloaded=True)
-        self._record("model_download_done", tag=tag)
-        self.out(f"{tag} is downloaded.")
+        self._register(tag)
+        self._record("model_download_done", tag=tag, persistent=True)
+        self.out(f"{tag} is downloaded and will be kept for next time.")
         return True
 
     # -- finish -------------------------------------------------------------
 
-    def finish(self, tag: str, downloaded: bool) -> None:
-        """Unload (and optionally delete) the model. Never raises."""
-        if not self.keep_loaded:
-            try:
-                self.client.unload(tag)
-                self.out("Model unloaded from memory.")
-                self._record("model_unloaded", tag=tag)
-            except OllamaError:
-                pass  # the model will unload itself after its keep-alive time
+    def finish(self, tag: str, downloaded: bool = False) -> None:
+        """Unregister this session and optionally unload. Never raises.
 
-        delete_failed = False
-        if downloaded and not self.keep_model:
-            try:
-                self.client.delete(tag)
-                self.out(f"Model {tag} removed from disk (it can be downloaded again next time).")
-                self._record("model_deleted", tag=tag)
-            except OllamaError as exc:
-                delete_failed = True
-                self.out(f"Could not remove the model from disk: {exc}")
-                self._record("model_delete_failed", tag=tag, error=str(exc))
-        elif downloaded and self.keep_model:
-            self.out(f"Model {tag} kept on disk (--keep).")
-            self._record("model_kept", tag=tag)
-        if not delete_failed:
-            # If deletion failed, keep the marker so the next run tries again.
-            self._clear_marker()
+        `downloaded` is accepted for compatibility and ignored: cached models
+        are never deleted.
+        """
+        try:
+            if self.unload:
+                if self.in_use(tag):
+                    self.out(
+                        f"Model {tag} is still in use by another pcaid session; "
+                        "it was left loaded."
+                    )
+                    self._record("model_unload_skipped", tag=tag, reason="in use")
+                else:
+                    try:
+                        self.client.unload(tag)
+                        self.out("Model unloaded from memory (--unload).")
+                        self._record("model_unloaded", tag=tag, reason="--unload")
+                    except OllamaError:
+                        pass  # it will unload itself after its keep-alive time
+            else:
+                self._record("model_left_loaded", tag=tag,
+                             reason="persistent cache; use --unload to free memory")
+        finally:
+            self._unregister()

@@ -18,13 +18,14 @@ from __future__ import annotations
 import os
 import platform
 import shutil
+import stat
 import tempfile
 import time
 from pathlib import Path
 from typing import Optional
 
 from .checks import _run
-from .permissions import ChangePreview, WRITE
+from .permissions import APPROVAL_REQUIRED, ChangePreview, PRIVILEGED
 from .toolbox import Tool, ToolContext
 
 
@@ -94,43 +95,175 @@ def temp_roots() -> list:
     else:
         candidates.append(Path(tempfile.gettempdir()))
     result = []
+    home = Path.home().resolve()
     for path in candidates:
         try:
             resolved = path.resolve()
         except OSError:
+            continue
+        # Never treat a filesystem root or the home folder itself as a temp
+        # root: deleting "everything old" there would be far too broad.
+        if resolved == Path(resolved.anchor) or resolved == home:
             continue
         if resolved.is_dir() and resolved not in result:
             result.append(resolved)
     return result
 
 
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        return os.path.commonpath([str(path), str(root)]) == str(root)
+    except (ValueError, OSError):
+        return False
+
+
 def _scan_temp(days: int, max_mb: int) -> tuple:
-    """Find deletable files: regular, not links, older than `days`, under max_mb."""
+    """Find deletable files: regular, not links, older than `days`, under max_mb.
+
+    Each result also carries its temp root, so deletion can stay inside that
+    root even if the tree changes between the scan and the delete.
+    """
     cutoff = time.time() - days * 86400
     limit_bytes = max_mb * 1024 * 1024
     found = []
     total = 0
     for root in temp_roots():
-        for directory, dirnames, filenames in os.walk(root, followlinks=False):
-            # Do not descend into links or hidden system folders.
-            dirnames[:] = [name for name in dirnames
-                           if not os.path.islink(os.path.join(directory, name))]
-            for name in filenames:
-                path = os.path.join(directory, name)
+        stack = [root]
+        while stack:
+            directory = stack.pop()
+            try:
+                entries = list(os.scandir(directory))
+            except OSError:
+                continue
+            for entry in entries:
                 try:
-                    info = os.lstat(path)
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(Path(entry.path))
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    info = entry.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                if not os.path.isfile(path) or os.path.islink(path):
+                if not stat.S_ISREG(info.st_mode):
                     continue
                 if info.st_mtime > cutoff or info.st_size <= 0:
                     continue
                 if total + info.st_size > limit_bytes:
                     continue
-                found.append((path, info.st_size, info.st_mtime))
+                found.append((root, Path(entry.path), info.st_size, info.st_mtime,
+                              info.st_dev, info.st_ino))
                 total += info.st_size
-    found.sort(key=lambda item: item[2])  # oldest first
+    found.sort(key=lambda item: item[3])  # oldest first
     return found, total
+
+
+def _relative_parts(root: Path, path: Path):
+    """Return the path components below root, or None if path is not below it."""
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        return None
+    parts = relative.parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        return None
+    return parts
+
+
+def _open_dir(path, dir_fd=None):
+    """Open a directory without following a symlink at the final component."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    if dir_fd is None:
+        return os.open(path, flags)
+    return os.open(path, flags, dir_fd=dir_fd)
+
+
+def _walk_to_parent(root: Path, parts):
+    """Open the parent of the final component using openat-style traversal.
+
+    Each component is opened with O_NOFOLLOW. A directory swapped for a symlink
+    after the scan therefore cannot redirect the delete outside the temp root.
+    """
+    dir_fd = _open_dir(root)
+    try:
+        for part in parts[:-1]:
+            next_fd = _open_dir(part, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        return dir_fd
+    except Exception:
+        os.close(dir_fd)
+        raise
+
+
+def _unlink_candidate(root: Path, path: Path, device: int, inode: int) -> bool:
+    """Delete one regular file, re-checking that it is the same file.
+
+    Symlinks are never followed. On POSIX the parent directory is opened by
+    walking each component with O_NOFOLLOW, so a renamed or replaced parent
+    cannot redirect the delete outside the temp root. The inode/device and file
+    type are checked again through that directory descriptor immediately
+    before the unlink. Windows has no dir_fd API in Python; there the real path
+    and lstat identity are checked immediately before removal.
+    """
+    try:
+        if not _is_within(path, root):
+            return False
+        parts = _relative_parts(root, path)
+        if parts is None:
+            return False
+        if os.name != "nt":
+            parent_fd = _walk_to_parent(root, parts)
+            try:
+                info = os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode):
+                    return False
+                if info.st_dev != device or info.st_ino != inode:
+                    return False
+                os.unlink(parts[-1], dir_fd=parent_fd)
+                return True
+            finally:
+                os.close(parent_fd)
+        # Windows: no dir_fd support. Re-check lstat immediately before delete.
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_dev != device or info.st_ino != inode:
+            return False
+        if not _is_within(Path(os.path.realpath(path)), Path(os.path.realpath(root))):
+            return False
+        os.remove(path)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _rmdir_candidate(root: Path, folder: Path) -> bool:
+    """Remove one empty subfolder without following links, never the root."""
+    try:
+        parts = _relative_parts(root, folder)
+        if parts is None:
+            return False
+        if os.name != "nt":
+            parent_fd = _walk_to_parent(root, parts)
+            try:
+                info = os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)
+                if not stat.S_ISDIR(info.st_mode):
+                    return False
+                os.rmdir(parts[-1], dir_fd=parent_fd)
+                return True
+            finally:
+                os.close(parent_fd)
+        if not _is_within(Path(os.path.realpath(folder)), Path(os.path.realpath(root))):
+            return False
+        if Path(os.path.realpath(folder)) == Path(os.path.realpath(root)):
+            return False
+        if os.path.islink(folder):
+            return False
+        os.rmdir(folder)
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def _clear_temp(arguments: dict, _context: ToolContext) -> str:
@@ -140,51 +273,58 @@ def _clear_temp(arguments: dict, _context: ToolContext) -> str:
     if not found:
         return f"No temporary files older than {days} days were found (or they are in use)."
 
+    roots = {str(root) for root in temp_roots()}
     removed = 0
     removed_bytes = 0
     failed = 0
     folders = set()
-    for path, size, _mtime in found:
-        try:
-            os.remove(path)
+    for root, path, size, _mtime, device, inode in found:
+        if str(root) in roots and _unlink_candidate(root, path, device, inode):
             removed += 1
             removed_bytes += size
-            folders.add(os.path.dirname(path))
-        except OSError:
-            failed += 1  # locked by a running program is normal
+            folders.add((root, path.parent))
+        else:
+            failed += 1  # locked/in use/changed, which is normal
 
-    # Remove now-empty subfolders, but never the temp root itself.
-    roots = {str(root) for root in temp_roots()}
-    for folder in sorted(folders, key=len, reverse=True):
-        if folder in roots:
+    # Remove now-empty subfolders deepest-first, but never a temp root or
+    # anything outside it.
+    for root, folder in sorted(folders, key=lambda item: len(str(item[1])), reverse=True):
+        if str(folder) in roots or folder == root:
             continue
-        try:
-            os.rmdir(folder)
-        except OSError:
-            pass
+        _rmdir_candidate(root, folder)
 
     text = (f"Deleted {removed} temporary file(s), freeing {removed_bytes / 1024 ** 2:.1f} MB. "
             f"Files older than {days} days were selected, up to {max_mb} MB.")
     if failed:
-        text += f" {failed} file(s) were in use and were left alone."
+        text += f" {failed} file(s) were in use, changed, or could not be removed."
     return text
 
 
 def _clear_temp_preview(arguments: dict) -> ChangePreview:
     days = int(arguments.get("days", 7))
     max_mb = int(arguments.get("max_mb", 500))
+    roots = temp_roots()
     try:
         found, total = _scan_temp(days, max_mb)
         detail = (f"About {len(found)} file(s), {total / 1024 ** 2:.1f} MB, in the user "
                   f"temporary folder(s). Files newer than {days} days stay.")
+        scope = ", ".join(str(root) for root in roots) or "no temp folder found"
+        if found:
+            ages = [max(0.0, (time.time() - item[3]) / 86400) for item in found]
+            detail += (f" Oldest selected file: about {max(ages):.0f} days old; "
+                       f"newest selected file: about {min(ages):.0f} days old.")
     except Exception:
         detail = f"Files older than {days} days in the user temporary folder(s), up to {max_mb} MB."
+        scope = ", ".join(str(root) for root in roots) or "temp folder unavailable"
     return ChangePreview(
         action=f"Delete temporary files older than {days} days (up to {max_mb} MB).",
         detail=detail,
+        scope=scope,
         undo=("Deleted temporary files cannot be restored. They are recreated by programs "
               "when needed; no documents or program files are included."),
-        warning="Close programs that are doing important work first; a file in use is skipped.",
+        warning=("Only regular files inside the user temp folder are touched; symlinks, "
+                 "folders and the temp root itself are never deleted. Close programs that "
+                 "are doing important work first; a file in use is skipped."),
     )
 
 
@@ -254,7 +394,7 @@ def build_action_tools(family: Optional[str] = None) -> list:
             parameters={"type": "object", "properties": {},
                         "additionalProperties": False},
             handler=flush,
-            tier=WRITE,
+            tier=APPROVAL_REQUIRED,
             preview=lambda _args: _flush_dns_preview(family),
             summary=lambda _args: "clearing the DNS cache",
         ),
@@ -271,7 +411,7 @@ def build_action_tools(family: Optional[str] = None) -> list:
                 "additionalProperties": False,
             },
             handler=clear,
-            tier=WRITE,
+            tier=APPROVAL_REQUIRED,
             preview=_clear_temp_preview,
             summary=lambda args: (f"clearing temp files older than "
                                   f"{args.get('days', 7)} days"),
@@ -283,7 +423,7 @@ def build_action_tools(family: Optional[str] = None) -> list:
             parameters={"type": "object", "properties": {},
                         "additionalProperties": False},
             handler=spooler,
-            tier=WRITE,
+            tier=PRIVILEGED,
             preview=lambda _args: _restart_spooler_preview(family),
             summary=lambda _args: "restarting the print service",
         ),

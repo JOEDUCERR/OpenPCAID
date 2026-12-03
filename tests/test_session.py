@@ -60,8 +60,8 @@ class PromptTests(unittest.TestCase):
         self.assertIn("2 to 4 options", small)
 
     def test_change_rules_follow_the_tier(self):
-        read_only = build_system_prompt("x", "Ubuntu", "Linux", can_write_commands=False)
-        writable = build_system_prompt("x", "Ubuntu", "Linux", can_write_commands=True)
+        read_only = build_system_prompt("x", "Ubuntu", "Linux", allow_changes=False)
+        writable = build_system_prompt("x", "Ubuntu", "Linux", allow_changes=True)
         self.assertIn("cannot change this PC", read_only)
         self.assertIn("change tools", writable)
 
@@ -230,6 +230,7 @@ class ToolLoopTests(unittest.TestCase):
         self.assertEqual(second[-1]["role"], "tool")
         self.assertEqual(second[-1]["tool_name"], "check_disk_space")
         self.assertEqual(second[-1]["content"], "42 GB free")
+        self.assertEqual(fake.invalid_tool_messages, [])
         self.assertIn("tool_calls", second[-2])
         self.assertEqual(session.history[-1]["content"], "You have 42 GB free.")
         stats = events[-1]

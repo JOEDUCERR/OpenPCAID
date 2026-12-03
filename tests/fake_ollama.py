@@ -27,8 +27,11 @@ class FakeOllama:
         pull_error=None,
         delete_error=None,
         pull_events=None,
+        version="0.40.19",
     ):
         self.models = list(models)
+        self.version = version
+        self.invalid_tool_messages = []
         self.reply_chunks = list(reply_chunks)
         self.thinking_chunks = list(thinking_chunks)
         self.capabilities = list(capabilities)
@@ -133,7 +136,7 @@ class FakeOllama:
             def do_GET(self):
                 fake.requests.append(("GET", self.path, None))
                 if self.path == "/api/version":
-                    self._send_json(200, {"version": "0.0.test"})
+                    self._send_json(200, {"version": fake.version})
                 elif self.path == "/api/tags":
                     self._send_json(200, {"models": [{"name": name} for name in fake.models]})
                 elif self.path == "/api/ps":
@@ -175,6 +178,11 @@ class FakeOllama:
                 elif self.path == "/api/chat":
                     if not fake.knows(model):
                         return self._not_found(model)
+                    # Contract check: Ollama's tool-result message carries
+                    # "tool_name" (not OpenAI's "tool_call_id").
+                    for message in body.get("messages") or []:
+                        if message.get("role") == "tool" and not message.get("tool_name"):
+                            fake.invalid_tool_messages.append(message)
                     if body.get("messages") == []:  # Ollama's "just load the model"
                         if fake.preload_error:
                             return self._send_json(500, {"error": fake.preload_error})

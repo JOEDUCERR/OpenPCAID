@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from pcaid import actions
-from pcaid.permissions import WRITE
+from pcaid.permissions import APPROVAL_REQUIRED, PRIVILEGED
 from pcaid.toolbox import ToolContext
 
 
@@ -81,12 +81,52 @@ class TempTests(unittest.TestCase):
         self.assertEqual(tool.parameters["properties"]["days"]["minimum"], 1)
         self.assertEqual(tool.parameters["properties"]["days"]["maximum"], 30)
 
-    def test_preview_reports_count_and_size(self):
+    def test_preview_reports_count_size_and_scope(self):
         with mock.patch("pcaid.actions.temp_roots", return_value=[self.root]):
             preview = actions._clear_temp_preview({"days": 7, "max_mb": 100})
         self.assertIn("1 file", preview.detail)
+        self.assertIn("Oldest selected file", preview.detail)
+        self.assertIn(str(self.root), preview.scope)
         self.assertIn("cannot be restored", preview.undo)
-        self.assertIn("Close programs", preview.warning)
+        self.assertIn("symlinks", preview.warning)
+
+    def test_symlinks_are_not_followed_or_deleted(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        target = Path(outside.name) / "important.txt"
+        target.write_text("keep me", encoding="utf-8")
+        old_time = time.time() - 10 * 86400
+        os.utime(target, (old_time, old_time))
+        link = self.root / "link.tmp"
+        try:
+            link.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are not available here")
+        self.run_clear()
+        self.assertTrue(target.exists())
+        self.assertTrue(link.is_symlink())
+
+    def test_the_temp_root_itself_is_never_deleted(self):
+        empty = self.root / "old-subfolder"
+        empty.mkdir()
+        old_file = empty / "old.tmp"
+        old_file.write_text("old", encoding="utf-8")
+        old_time = time.time() - 10 * 86400
+        os.utime(old_file, (old_time, old_time))
+        self.run_clear()
+        self.assertFalse(old_file.exists())
+        self.assertFalse(empty.exists())
+        self.assertTrue(self.root.exists())
+
+    def test_delete_rechecks_the_identity_of_the_file(self):
+        info = self.old.stat()
+        # A different inode/device must be refused, even at the same path.
+        self.assertFalse(actions._unlink_candidate(
+            self.root, self.old, info.st_dev, info.st_ino + 1))
+        self.assertTrue(self.old.exists())
+        self.assertTrue(actions._unlink_candidate(
+            self.root, self.old, info.st_dev, info.st_ino))
+        self.assertFalse(self.old.exists())
 
     def test_empty_folder_is_reported(self):
         empty = tempfile.TemporaryDirectory()
@@ -122,12 +162,14 @@ class SpoolerTests(unittest.TestCase):
 
 
 class ToolListTests(unittest.TestCase):
-    def test_actions_are_write_tier_and_have_previews(self):
+    def test_action_tiers_and_previews(self):
         tools = {tool.name: tool for tool in actions.build_action_tools("Linux")}
         self.assertEqual(set(tools), {"flush_dns_cache", "clear_temp_files",
                                       "restart_print_spooler"})
+        self.assertEqual(tools["flush_dns_cache"].tier, APPROVAL_REQUIRED)
+        self.assertEqual(tools["clear_temp_files"].tier, APPROVAL_REQUIRED)
+        self.assertEqual(tools["restart_print_spooler"].tier, PRIVILEGED)
         for tool in tools.values():
-            self.assertEqual(tool.tier, WRITE)
             self.assertIsNotNone(tool.preview)
 
 

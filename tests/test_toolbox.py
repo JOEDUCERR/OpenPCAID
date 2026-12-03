@@ -8,12 +8,14 @@ Run from the project root:
 import unittest
 from unittest import mock
 
-from pcaid.permissions import BLOCKED, READ, WRITE, ChangePreview, PermissionManager
+from pcaid.permissions import (APPROVAL_REQUIRED, BLOCKED, PRIVILEGED, READ,
+                               READ_ONLY, WRITE, ChangePreview,
+                               PermissionManager)
 from pcaid.toolbox import (MAX_OUTPUT_CHARS, Tool, ToolArgumentError, ToolContext,
                            Toolbox, describe_call, validate_arguments)
 
 
-def make_tool(name="probe", tier=READ, handler=None, parameters=None, preview=None):
+def make_tool(name="probe", tier=READ_ONLY, handler=None, parameters=None, preview=None):
     return Tool(
         name=name,
         description="test tool",
@@ -106,6 +108,11 @@ class RunTests(unittest.TestCase):
         permissions = PermissionManager(confirmer=confirmer, allow_changes=allow_changes)
         return Toolbox(tools or [make_tool()], context, permissions=permissions, log=log)
 
+    def test_tool_defaults_to_read_only(self):
+        self.assertEqual(make_tool().tier, READ_ONLY)
+        self.assertFalse(ToolContext(family="Linux").allow_changes)
+        self.assertFalse(PermissionManager().allow_changes)
+
     def test_unknown_tool_is_an_error_result(self):
         result = self.make_box().run("ghost", {})
         self.assertFalse(result.ok)
@@ -122,6 +129,16 @@ class RunTests(unittest.TestCase):
         result = self.make_box([make_tool(handler=lambda a, c: "x" * 5000)]).run("probe", {})
         self.assertLessEqual(len(result.content), MAX_OUTPUT_CHARS + 80)
         self.assertIn("output cut off", result.content)
+
+    def test_structured_output_keeps_its_shape_and_is_sanitized(self):
+        handler = lambda a, c: {"paths": ["/home/alice/report.txt", "ok"],
+                                "token": "api_key=sk-123"}
+        result = self.make_box([make_tool(handler=handler)]).run("probe", {})
+        self.assertTrue(result.ok)
+        self.assertIn('"paths"', result.content)
+        self.assertIn("ok", result.content)
+        self.assertNotIn("alice", result.content)
+        self.assertNotIn("sk-123", result.content)
 
     def test_invalid_arguments_do_not_run_the_handler(self):
         called = []
@@ -140,30 +157,39 @@ class RunTests(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertEqual(asked, [])
 
-    def test_write_tool_needs_a_yes(self):
+    def test_approval_tool_needs_a_yes(self):
         asked = []
         preview = lambda args: ChangePreview(action="do the thing", undo="nothing")
-        box = self.make_box([make_tool(tier=WRITE, preview=preview)],
+        box = self.make_box([make_tool(tier=APPROVAL_REQUIRED, preview=preview)],
                             confirmer=lambda text: asked.append(text) or True)
         result = box.run("probe", {})
         self.assertTrue(result.ok)
         self.assertIn("do the thing", asked[0])
         self.assertIn("Undo: nothing", asked[0])
 
-    def test_write_tool_can_be_declined(self):
+    def test_approval_tool_can_be_declined(self):
         preview = lambda args: ChangePreview(action="do the thing")
-        box = self.make_box([make_tool(tier=WRITE, preview=preview)],
+        box = self.make_box([make_tool(tier=APPROVAL_REQUIRED, preview=preview)],
                             confirmer=lambda text: False)
         result = box.run("probe", {})
         self.assertFalse(result.ok)
         self.assertTrue(result.declined)
         self.assertIn("did not approve", result.content)
 
-    def test_changes_disabled_means_no_write_tool(self):
-        box = self.make_box([make_tool(tier=WRITE)], allow_changes=False)
+    def test_changes_disabled_means_no_approval_tool(self):
+        box = self.make_box([make_tool(tier=APPROVAL_REQUIRED)], allow_changes=False)
         result = box.run("probe", {})
         self.assertFalse(result.ok)
-        self.assertIn("--no-changes", result.content)
+        self.assertIn("--allow-changes", result.content)
+
+    def test_privileged_tool_is_refused_without_asking(self):
+        asked = []
+        box = self.make_box([make_tool(tier=PRIVILEGED)],
+                            confirmer=lambda text: asked.append(text) or True)
+        result = box.run("probe", {})
+        self.assertFalse(result.ok)
+        self.assertIn("administrator/root", result.content)
+        self.assertEqual(asked, [])
 
     def test_blocked_tool_never_runs(self):
         called = []

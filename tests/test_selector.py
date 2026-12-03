@@ -8,9 +8,13 @@ Run from the project root:
 import unittest
 
 from pcaid.profiler import collect_profile
-from pcaid.selector import Selection, find_model, load_models, select_model
+from pcaid.selector import (OUTCOME_CAN_RUN, OUTCOME_NOT_RECOMMENDED,
+                            OUTCOME_RECOMMENDED, ModelSettings, Selection,
+                            assess_model, estimate_memory, find_model,
+                            load_models, read_capacity, select_model)
 
-MODELS, HEADROOM = load_models()
+MODELS, SETTINGS = load_models()
+HEADROOM = SETTINGS.disk_headroom_gb
 
 
 def make_profile(free_ram=8.0, total_ram=16.0, threads=8, free_disk=50.0,
@@ -27,29 +31,68 @@ def make_profile(free_ram=8.0, total_ram=16.0, threads=8, free_disk=50.0,
     return profile
 
 
-def gpu(vendor="NVIDIA", vram_gb=None, unified=False):
+def gpu(vendor="NVIDIA", vram_gb=None, unified=False, free_gb=None):
     return {"name": f"{vendor} test GPU", "vendor": vendor,
-            "vram_gb": vram_gb, "unified_memory": unified}
+            "vram_gb": vram_gb, "vram_free_gb": free_gb, "unified_memory": unified}
 
 
-def choose(profile, preference="auto"):
-    return select_model(profile, MODELS, preference, HEADROOM)
+def choose(profile, preference="auto", ctx=None):
+    return select_model(profile, MODELS, preference, SETTINGS, ctx)
 
 
 class ConfigTests(unittest.TestCase):
     def test_models_json_loads_in_size_order(self):
         self.assertEqual([m.id for m in MODELS], ["tiny", "small", "medium", "large"])
         self.assertGreater(HEADROOM, 0)
+        self.assertIsInstance(SETTINGS, ModelSettings)
 
-    def test_tiers_carry_tool_and_change_flags(self):
-        self.assertFalse(find_model(MODELS, "qwen3.5:0.8b").can_write_commands)
-        self.assertFalse(find_model(MODELS, "qwen3.5:2b").can_write_commands)
-        self.assertTrue(find_model(MODELS, "qwen3.5:4b").can_write_commands)
-        self.assertTrue(all(model.supports_tools for model in MODELS))
+    def test_tiers_do_not_carry_permission_flags(self):
+        for model in MODELS:
+            self.assertFalse(hasattr(model, "can_write_commands"))
+            self.assertTrue(model.supports_tools)
+            self.assertNotIn("min_ram_gb", model.__dataclass_fields__)
+
+    def test_every_tier_has_architecture_metadata(self):
+        for model in MODELS:
+            architecture = model.architecture
+            self.assertGreater(architecture.get("parameters_b"), 0)
+            self.assertGreater(architecture.get("kv_bytes_per_token"), 0)
+            self.assertGreater(architecture.get("max_context_tokens"), 0)
+            self.assertTrue(architecture.get("estimated"))
 
     def test_find_model_accepts_a_missing_latest_suffix(self):
         self.assertEqual(find_model(MODELS, "qwen3.5:4b").id, "medium")
         self.assertIsNone(find_model(MODELS, "not-a-model"))
+
+
+class EstimateTests(unittest.TestCase):
+    def test_larger_context_needs_a_larger_kv_cache(self):
+        cap = make_profile(free_ram=24, total_ram=32, gpus=[gpu("NVIDIA", 12)])
+        small = estimate_memory(find_model(MODELS, "qwen3.5:4b"),
+                                read_capacity(cap), 4096, SETTINGS)
+        large = estimate_memory(find_model(MODELS, "qwen3.5:4b"),
+                                read_capacity(cap), 16384, SETTINGS)
+        self.assertGreater(large.kv_cache_gb, small.kv_cache_gb)
+        self.assertGreater(large.required_gb, small.required_gb)
+
+    def test_breakdown_adds_up(self):
+        cap = read_capacity(make_profile(
+            free_ram=24, total_ram=32, gpus=[gpu("NVIDIA", 12)]))
+        estimate = estimate_memory(find_model(MODELS, "qwen3.5:4b"), cap, 8192, SETTINGS)
+        total = (estimate.weights_gb + estimate.kv_cache_gb
+                 + estimate.runtime_overhead_gb + estimate.reserve_gb)
+        self.assertAlmostEqual(estimate.required_gb, total, places=6)
+        self.assertEqual(estimate.mode, "gpu")
+
+    def test_free_vram_is_used_when_available(self):
+        cap = read_capacity(make_profile(
+            free_ram=24, total_ram=32, gpus=[gpu("NVIDIA", 12, free_gb=2.0)]))
+        result = choose(make_profile(free_ram=24, total_ram=32,
+                                     gpus=[gpu("NVIDIA", 12, free_gb=2.0)]))
+        # With only 2 GB free VRAM, the 9B model cannot sit on the GPU and
+        # there is enough RAM for only the smaller tiers.
+        self.assertNotEqual(result.model.id, "large")
+        self.assertEqual(cap.vram_free_gb, 2.0)
 
 
 class AutoSelectionTests(unittest.TestCase):
@@ -57,6 +100,7 @@ class AutoSelectionTests(unittest.TestCase):
         result = choose(make_profile(free_ram=24, total_ram=32, threads=16,
                                      gpus=[gpu("NVIDIA", 12.0)]))
         self.assertEqual(result.model.id, "large")
+        self.assertEqual(result.assessments[-1].outcome, OUTCOME_RECOMMENDED)
 
     def test_amd_laptop_from_real_windows_run(self):
         # Numbers from the first real Windows run: AMD GPU with unknown VRAM,
@@ -65,7 +109,10 @@ class AutoSelectionTests(unittest.TestCase):
             free_ram=7.4, total_ram=15.3, threads=16, free_disk=53.0,
             gpus=[gpu("AMD", 0.5), gpu("AMD", None)]))
         self.assertEqual(result.model.id, "medium")
-        self.assertTrue(any("Qwen3.5 9B" in r and "9.0 GB" in r for r in result.reasons))
+        self.assertTrue(any("Qwen3.5 9B" in r and "cannot run" in r
+                            for r in result.reasons))
+        self.assertTrue(any("Qwen3.5 4B" in r and "6.5 GB" in r
+                            for r in result.reasons))
 
     def test_gpu_lets_a_bigger_model_run_than_ram_alone(self):
         result = choose(make_profile(free_ram=3.0, total_ram=8.0, threads=4,
@@ -75,19 +122,25 @@ class AutoSelectionTests(unittest.TestCase):
     def test_apple_silicon_uses_unified_memory(self):
         result = choose(make_profile(free_ram=10.0, total_ram=16.0, threads=8,
                                      gpus=[gpu("Apple", None, unified=True)]))
+        self.assertEqual(result.model.id, "medium")
+
+    def test_apple_silicon_with_more_free_memory_gets_the_largest(self):
+        result = choose(make_profile(free_ram=14.0, total_ram=16.0, threads=8,
+                                     gpus=[gpu("Apple", None, unified=True)]))
         self.assertEqual(result.model.id, "large")
 
     def test_amd_and_intel_gpus_do_not_count_as_acceleration(self):
-        result = choose(make_profile(free_ram=3.0, threads=4,
+        result = choose(make_profile(free_ram=3.0, total_ram=4.5, threads=4,
                                      gpus=[gpu("AMD", 8.0), gpu("Intel", 2.0)]))
         self.assertEqual(result.model.id, "tiny")
+        self.assertEqual(result.assessments[0].memory.mode, "cpu")
 
     def test_few_cpu_threads_hold_the_choice_back(self):
-        result = choose(make_profile(free_ram=12.0, threads=2))
+        result = choose(make_profile(free_ram=12.0, total_ram=16.0, threads=2))
         self.assertEqual(result.model.id, "tiny")
 
     def test_nothing_comfortable_falls_back_to_smallest_with_warning(self):
-        result = choose(make_profile(free_ram=5.0, threads=1))
+        result = choose(make_profile(free_ram=5.0, total_ram=16.0, threads=1))
         self.assertEqual(result.model.id, "tiny")
         self.assertTrue(any("threads" in w for w in result.warnings))
 
@@ -99,11 +152,11 @@ class PreferenceTests(unittest.TestCase):
         self.assertEqual(result.model.id, "tiny")
 
     def test_heavy_never_exceeds_what_fits(self):
-        result = choose(make_profile(free_ram=7.4, threads=16), "heavy")
-        self.assertEqual(result.model.id, "medium")  # large needs 9 GB
+        result = choose(make_profile(free_ram=7.4, total_ram=15.3, threads=16), "heavy")
+        self.assertEqual(result.model.id, "medium")  # the 9B does not fit
 
     def test_heavy_can_pick_a_slow_model_but_warns(self):
-        result = choose(make_profile(free_ram=12.0, threads=2), "heavy")
+        result = choose(make_profile(free_ram=12.0, total_ram=16.0, threads=2), "heavy")
         self.assertEqual(result.model.id, "large")
         self.assertTrue(any("threads" in w for w in result.warnings))
 
@@ -116,7 +169,7 @@ class LimitTests(unittest.TestCase):
     def test_too_little_ram_means_no_model(self):
         result = choose(make_profile(free_ram=1.5, total_ram=4.0))
         self.assertIsNone(result.model)
-        self.assertTrue(any("smallest" in r and "2.0 GB" in r for r in result.reasons))
+        self.assertTrue(any("smallest" in r and "about" in r for r in result.reasons))
 
     def test_no_model_even_when_light_is_requested(self):
         self.assertIsNone(choose(make_profile(free_ram=1.5), "light").model)
@@ -132,6 +185,34 @@ class LimitTests(unittest.TestCase):
 
     def test_too_little_disk_for_any_model(self):
         self.assertIsNone(choose(make_profile(free_disk=1.0)).model)
+
+    def test_assess_model_reports_three_outcomes(self):
+        profile = make_profile(free_ram=7.4, total_ram=15.3, threads=16)
+        outcomes = [assess_model(model, profile=profile, settings=SETTINGS).outcome
+                    for model in MODELS]
+        self.assertEqual(outcomes, [OUTCOME_RECOMMENDED, OUTCOME_RECOMMENDED,
+                                    OUTCOME_RECOMMENDED, OUTCOME_NOT_RECOMMENDED])
+
+
+class ContextTests(unittest.TestCase):
+    def test_ctx_is_honoured_in_the_estimate(self):
+        profile = make_profile(free_ram=6.25, total_ram=16.0, threads=8)
+        small_ctx = choose(profile, ctx=2048)
+        large_ctx = choose(profile, ctx=32768)
+        self.assertEqual(small_ctx.context_tokens, 2048)
+        self.assertEqual(large_ctx.context_tokens, 32768)
+        # A large KV cache must not make the estimate shrink.
+        self.assertGreater(large_ctx.assessments[0].memory.kv_cache_gb,
+                           small_ctx.assessments[0].memory.kv_cache_gb)
+
+    def test_requested_context_is_clamped_for_the_estimate(self):
+        model = find_model(MODELS, "qwen3.5:4b")
+        profile = make_profile(free_ram=32, total_ram=64)
+        result = assess_model(model, profile=profile, settings=SETTINGS,
+                              context_tokens=2_000_000)
+        self.assertLessEqual(result.memory.context_tokens, model.max_context_tokens)
+        self.assertEqual(result.outcome, OUTCOME_CAN_RUN)
+        self.assertIn("maximum", result.problem)
 
 
 class WarningTests(unittest.TestCase):

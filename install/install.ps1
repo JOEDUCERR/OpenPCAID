@@ -17,10 +17,10 @@ function Fail($Message) {
 
 $Python = Get-Command python -ErrorAction SilentlyContinue
 if (-not $Python) { $Python = Get-Command python3 -ErrorAction SilentlyContinue }
-if (-not $Python) { Fail "Python was not found. Install Python 3.9 or newer from https://python.org." }
+if (-not $Python) { Fail "Python was not found. Install Python 3.12 or newer from https://python.org." }
 
-& $Python.Source -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)"
-if ($LASTEXITCODE -ne 0) { Fail "Python 3.9 or newer is required." }
+& $Python.Source -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)"
+if ($LASTEXITCODE -ne 0) { Fail "Python 3.12 or newer (stable) is required." }
 
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 $Launcher = Join-Path $BinDir "pcaid.cmd"
