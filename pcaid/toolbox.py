@@ -19,6 +19,7 @@ these tools, small enough to audit and test.
 """
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import math
 import time
