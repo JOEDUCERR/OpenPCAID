@@ -105,6 +105,30 @@ class ModelSettings:
         return cls(**values)
 
 
+def architecture_kv_bytes(architecture: Optional[dict]) -> Optional[int]:
+    """Compute KV-cache bytes per token from explicit architecture fields.
+
+    Returns None when the metadata is incomplete, so callers can fall back to
+    the precomputed value or the conservative default. Only full-attention
+    layers are counted; hybrid linear-attention layers do not keep this cache.
+    """
+    architecture = architecture or {}
+    try:
+        full_layers = architecture.get("full_attention_layers")
+        if full_layers is None:
+            full_layers = architecture.get("layers")
+        layers = int(full_layers or 0)
+        kv_heads = int(architecture.get("kv_heads") or 0)
+        head_dim = int(architecture.get("head_dim") or 0)
+        element_bytes = int(architecture.get("kv_cache_bytes_per_element") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not (layers and kv_heads and head_dim and element_bytes):
+        return None
+    # Two tensors (keys and values) per layer, per token.
+    return 2 * layers * kv_heads * head_dim * element_bytes
+
+
 @dataclass(frozen=True)
 class ModelSpec:
     """One entry of models.json. Field names must match the JSON keys."""
@@ -128,7 +152,16 @@ class ModelSpec:
 
     @property
     def kv_bytes_per_token(self) -> Optional[int]:
-        """KV bytes per token from the model metadata, if present."""
+        """KV bytes per token, computed from the architecture when possible.
+
+        For a hybrid model only the full-attention layers keep a KV cache.
+        Per token per layer that is 2 (K and V) * kv_heads * head_dim *
+        bytes per element. The precomputed `kv_bytes_per_token` value is kept
+        as a fallback for model entries that do not list the architecture.
+        """
+        computed = architecture_kv_bytes(self.architecture)
+        if computed is not None:
+            return computed
         value = self.architecture.get("kv_bytes_per_token")
         try:
             return int(value) if value else None
@@ -164,6 +197,8 @@ class MemoryEstimate:
     headroom_gb: Optional[float]
     fits: bool
     source: str = "estimated"
+    requested_tokens: int = 0
+    clamped: bool = False
 
     def describe(self) -> str:
         where = {"gpu": "GPU memory", "unified": "shared memory",
@@ -172,6 +207,9 @@ class MemoryEstimate:
                 f"({self.weights_gb:.1f} weights + {self.kv_cache_gb:.1f} KV cache "
                 f"at {self.context_tokens} tokens + {self.runtime_overhead_gb:.1f} runtime "
                 f"+ {self.reserve_gb:.1f} reserve)")
+        if self.clamped and self.requested_tokens:
+            text += (f"; the requested {self.requested_tokens} tokens exceed the model "
+                     f"maximum, so the estimate uses {self.context_tokens}")
         if self.available_gb is not None:
             text += f"; {self.available_gb:.1f} GB available"
         return text
@@ -229,7 +267,7 @@ def load_models(path: Path = MODELS_FILE) -> tuple:
 
     def size(model: ModelSpec) -> float:
         weights = model.weights_gb or model.download_gb
-        return weights + (model.architecture.get("kv_bytes_per_token") or 0) / GB
+        return weights + (model.kv_bytes_per_token or 0) / GB
 
     for smaller, larger in zip(models, models[1:]):
         if size(larger) <= size(smaller):
@@ -249,6 +287,80 @@ def find_model(models: list, tag: str) -> Optional[ModelSpec]:
         if ":" not in tag and model.ollama_tag == tag + ":latest":
             return model
     return None
+
+
+def spec_from_ollama(tag: str, details: Optional[dict],
+                     show_info: Optional[dict] = None) -> Optional[ModelSpec]:
+    """Build a best-effort ModelSpec for a tag that is not in models.json.
+
+    `details` is the /api/tags entry (it carries the on-disk size); `show_info`
+    is /api/show, whose model_info gives the layer/head/context metadata. This
+    lets `--model <unlisted tag>` get the same memory preflight as a tier
+    instead of being accepted with only a warning. Returns None when the size
+    is unknown, because guessing would defeat the check.
+    """
+    details = details or {}
+    try:
+        size_bytes = float(details.get("size") or 0)
+    except (TypeError, ValueError):
+        size_bytes = 0.0
+    if size_bytes <= 0:
+        return None
+
+    meta = details.get("details") or {}
+    info = show_info or {}
+    model_info = info.get("model_info") or {}
+    values = {}
+    for key, value in model_info.items():
+        short = str(key).split(".")[-1]
+        if short in ("block_count", "head_count_kv", "key_length",
+                     "value_length", "context_length", "embedding_length"):
+            values[short] = value
+
+    try:
+        layers = int(values.get("block_count") or 0)
+    except (TypeError, ValueError):
+        layers = 0
+    try:
+        kv_heads = int(values.get("head_count_kv") or 0)
+    except (TypeError, ValueError):
+        kv_heads = 0
+    head_dim = 0
+    for key in ("key_length", "value_length"):
+        try:
+            head_dim = max(head_dim, int(values.get(key) or 0))
+        except (TypeError, ValueError):
+            pass
+    try:
+        context = int(values.get("context_length")
+                      or meta.get("context_length") or 0)
+    except (TypeError, ValueError):
+        context = 0
+
+    architecture = {
+        "family": meta.get("family") or "unknown",
+        "kind": "custom tag from Ollama",
+        "layers": layers or None,
+        # A custom tag's hybrid layout is unknown; counting every block is the
+        # conservative choice (it can only overestimate the KV cache).
+        "full_attention_layers": layers or None,
+        "kv_heads": kv_heads or None,
+        "head_dim": head_dim or None,
+        "kv_cache_bytes_per_element": 2,
+        "max_context_tokens": context,
+        "source": "Ollama /api/tags + /api/show; estimated, not measured",
+        "estimated": True,
+    }
+    size_gb = size_bytes / GB
+    return ModelSpec(
+        id="custom",
+        name=tag,
+        ollama_tag=tag,
+        download_gb=round(size_gb, 2),
+        weights_gb=round(size_gb * 0.95, 2),
+        runtime_overhead_gb=0.7,
+        architecture=architecture,
+    )
 
 
 def _read_json(path: str) -> dict:
@@ -352,6 +464,7 @@ def estimate_memory(
     requested = max(1, int(context_tokens or settings.default_context_tokens))
     maximum = model.max_context_tokens
     used_ctx = min(requested, maximum) if maximum else requested
+    clamped = bool(maximum and requested > maximum)
     weights = model.weights_gb or model.download_gb * 0.95
     overhead = model.runtime_overhead_gb
     kv = _kv_gb(model, used_ctx, settings)
@@ -377,6 +490,8 @@ def estimate_memory(
             headroom_gb=headroom,
             fits=available is not None and available >= required,
             source=(model.architecture.get("source") or "estimated"),
+            requested_tokens=requested,
+            clamped=clamped,
         )
 
     if cap.accelerator == "discrete" and cap.vram_gb:
@@ -551,6 +666,12 @@ def select_model(
 
     if chosen.outcome != OUTCOME_RECOMMENDED:
         warnings.append(f"{chosen.model.name}: {chosen.problem}.")
+    if chosen.memory.clamped:
+        warnings.append(
+            f"Requested context {ctx} tokens is larger than {chosen.model.name}'s "
+            f"maximum of {chosen.model.max_context_tokens}; Ollama will clamp it. "
+            f"The estimate uses {chosen.memory.context_tokens} tokens."
+        )
 
     # Explain why the next size up was not chosen (not needed for 'light').
     index = assessments.index(chosen)

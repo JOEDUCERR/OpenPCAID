@@ -397,9 +397,9 @@ Unknown commands are reported locally and are not sent to the model.
 - Disk space for the chosen model (about 1.0 GB to 6.6 GB), cached by Ollama.
 - No Python packages: only the standard library is used.
 
-Supported systems: Windows 10/11, macOS, Linux (tested on Ubuntu and Arch Linux).
-The program also runs on other Linux distributions, but those are not part of the
-test plan.
+Supported systems: Windows 10/11, macOS, Linux. This workspace tested Ubuntu
+24.04.4; Windows, macOS, Arch and other distributions are not part of the
+Phase 1 verified matrix.
 
 ### Install
 
@@ -652,15 +652,19 @@ never elevates itself.
 
 Safety details:
 
-- `clear_temp_files` only considers **regular files**, not symbolic links, that
-  are older than the requested number of days (1–30) and fit within the size
-  limit (10–5,000 MB). Each candidate is re-checked by device/inode immediately
-  before deletion; on POSIX pcaid walks the parent folders with `O_NOFOLLOW` and
-  unlinks through a directory descriptor, so a folder swapped for a symlink
-  cannot redirect the delete outside the temp root. It skips files that are in
-  use, never deletes the temp root, the home folder or a filesystem root, and
-  removes empty subfolders only after deleting files. The preview tells the user
-  how many files, how much space, and which temp roots will be touched.
+- `clear_temp_files` only considers **regular files owned by the current
+  user**, not symbolic links, that are older than the requested number of days
+  (1–30) and fit within the size limit (10–5,000 MB). The ownership check
+  matters on Linux/macOS, where `/tmp` is shared with other users. The preview
+  builds the exact candidate list, and the approved action executes that list;
+  a file created after the preview is not deleted. Each candidate is re-checked
+  by device/inode immediately before deletion; on POSIX pcaid walks the parent
+  folders with `O_NOFOLLOW` and unlinks through a directory descriptor, so a
+  folder swapped for a symlink cannot redirect the delete outside the temp
+  root. It skips files that are in use, never deletes the temp root, the home
+  folder or a filesystem root, and removes empty subfolders only after deleting
+  files. The preview tells the user how many files, how much space, which temp
+  roots, and that files owned by other users stay.
 - `restart_print_spooler` warns that documents currently printing may be
   cancelled and need to be sent again, but the tool is `privileged` and pcaid
   refuses to run it.
@@ -931,7 +935,7 @@ The project itself contains:
 
 ```
 pcaid/              the program
-tests/              249 tests and a fake Ollama server
+tests/              272 tests and a fake Ollama server
 evals/              28 realistic issues and a real-model runner
 install/            Linux/macOS and Windows installers
 docs/               Phase 1 validation matrix and hardware commands
@@ -950,7 +954,7 @@ explanation.md      this file
 python3 -m unittest discover -s tests -v
 ```
 
-This currently runs **249 tests** in about two seconds. They use a fake Ollama
+This currently runs **272 tests** in about four seconds. They use a fake Ollama
 server, canned command output and temporary folders. No Ollama, model or
 internet connection is needed. Coverage includes:
 
@@ -1013,9 +1017,15 @@ python3 -m pcaid.selector --explain  # why this model was chosen
 - Windows 11 and macOS. Their parsers and command construction are tested with
   canned data and unit tests, but they need real laptops.
 - The real-model tool loop on Windows and macOS.
-- NVIDIA, AMD and Intel GPU behavior under the new memory preflight.
-- Python 3.12, 3.13 and 3.15 (only 3.14.10 was available locally).
-- Ollama versions older than 0.40.19 (version gating is fake-server tested).
+- AMD and Intel GPU behavior under the new memory preflight. NVIDIA was a
+  smoke run (`ollama ps` showed 100% GPU); the VRAM estimate was not compared
+  with measured allocation. During validation the second card (PCI `04:00.0`)
+  later threw Xid 31/32/8 and CUDA lost devices 1-3. GPU 0 still worked, and
+  the `CUDA_VISIBLE_DEVICES=0` workaround loaded both 8B and 9B. That is a
+  hardware/driver fault, not a pcaid result; a clean all-GPU PASS still needs a
+  healthy machine or a reboot that clears the fault.
+- Python 3.13, 3.14 and 3.15 (only 3.12.3 was available locally).
+- Ollama versions older than 0.32.14 (version gating is fake-server tested).
 - Real model download/unload behavior on Windows and macOS. Model deletion is
   intentionally not tested because pcaid no longer deletes models.
 
@@ -1031,6 +1041,14 @@ python3 -m pcaid.selector --explain  # why this model was chosen
 - The memory estimates and the 6-call limit are conservative first guesses; tune
   them with the speed numbers printed after each answer and real measurements.
 - A busy PC gets a smaller model because selection uses available RAM.
+- With several GPUs, the estimate uses the largest single card, not the sum.
+  Ollama may still split a model across cards.
+- `--unload` only checks other pcaid sessions. It cannot see the Ollama app,
+  editor plugins or a manual `ollama run` using the same model, so leave
+  `--unload` off when sharing the model with other tools.
+- The Qwen3.5 tier tags in `models.json` were not in the Phase 1 validation
+  host's model store; use `--model` with an installed tag if a tier tag is
+  unavailable.
 - Tool output can contain text that tries to steer the model (prompt injection).
   Read-only tools and per-change approval limit the damage, but this needs care
   before adding more change tools.

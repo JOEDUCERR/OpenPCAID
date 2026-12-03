@@ -27,6 +27,12 @@ _IPV4 = re.compile(
     r"((?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)"
     r"(?![\d.])"
 )
+# A dotted number right after one of these words is far more likely to be a
+# version or build number than an address (for example "Python 3.12.3.1").
+_VERSION_CONTEXT = re.compile(
+    r"(?i)(?:version|build|release|kernel|python|ollama|windows|macos|ubuntu|"
+    r"debian|fedora|centos|arch)\s*[:=]?\s*$"
+)
 _MAC = re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:])")
 # IPv6, including compressed forms. Requiring at least three colons (or a
 # compressed "::") keeps clock times such as 12:30:45 out of the match.
@@ -46,7 +52,9 @@ _IPV6 = re.compile(
 _HOME_PATH = re.compile(
     r"(?:[A-Za-z]:\\(?:Users|Documents and Settings)\\[^\\\s]+[^ \t\r\n\"']*"
     r"|/home/[^/\s]+[^ \t\r\n\"']*"
-    r"|/Users/[^/\s]+[^ \t\r\n\"']*)",
+    r"|/Users/[^/\s]+[^ \t\r\n\"']*"
+    r"|/var/root(?:/[^ \t\r\n\"']*)?"
+    r"|/root(?=/|\s|$)(?:/[^ \t\r\n\"']*)?)",
     re.IGNORECASE,
 )
 # A UNC share (\\server\share\...). The server name is often a person or a
@@ -63,6 +71,15 @@ _SECRET = re.compile(
 _BEARER = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
 
 
+# Words that are also ordinary OS/distribution names. Redacting them would
+# mangle useful diagnostics (for example turning "Ubuntu 24.04" into
+# "[private] 24.04") without protecting anything identifying.
+_COMMON_NAMES = {
+    "localhost", "unknown", "ubuntu", "debian", "fedora", "centos", "arch",
+    "linux", "windows", "macos", "darwin", "root", "admin", "user", "test",
+}
+
+
 def _names() -> Iterable[str]:
     """Candidate private strings, longest first so substrings do not win."""
     seen = set()
@@ -74,9 +91,21 @@ def _names() -> Iterable[str]:
         os.environ.get("USERNAME"),
         os.environ.get("LOGNAME"),
     ):
-        if value and len(value) >= 3 and value.lower() not in ("localhost", "unknown"):
+        if (value and len(value) >= 3
+                and value.lower() not in _COMMON_NAMES):
             seen.add(value)
     return sorted(seen, key=len, reverse=True)
+
+
+def _redact_ipv4(text: str) -> str:
+    """Replace addresses, but leave a dotted version/build number alone."""
+    def replace(match):
+        prefix = text[max(0, match.start() - 40):match.start()]
+        if _VERSION_CONTEXT.search(prefix):
+            return match.group(0)
+        return "[address]"
+
+    return _IPV4.sub(replace, text)
 
 
 def _safe(func) -> Optional[str]:
@@ -119,7 +148,7 @@ def sanitize(text: str, extra: Iterable[str] = ()) -> str:
     cleaned = _HOME_PATH.sub("[home]", cleaned)
     cleaned = _MAC.sub("[mac]", cleaned)
     cleaned = _IPV6.sub("[address]", cleaned)
-    cleaned = _IPV4.sub("[address]", cleaned)
+    cleaned = _redact_ipv4(cleaned)
     cleaned = _EMAIL.sub("[email]", cleaned)
     return cleaned
 

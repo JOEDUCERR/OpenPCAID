@@ -88,6 +88,17 @@ class SetupTests(ChatTestCase):
         self.assertEqual(code, 1)
         self.assertIn("could not load the model", text)
         self.assertIn("not enough memory", text)
+        self.assertNotIn("GPU or driver fault", text)
+
+    def test_a_cuda_load_failure_gets_a_gpu_fault_hint(self):
+        fake = self.start(preload_error=(
+            "cudaMalloc failed: CUDA-capable device(s) is/are busy or unavailable"))
+        code, text = self.run_chat(fake, ["slow"], [])
+        self.assertEqual(code, 1)
+        self.assertIn("could not load the model", text)
+        self.assertIn("GPU or driver fault", text)
+        self.assertIn("journalctl -k", text)
+        self.assertIn("CUDA_VISIBLE_DEVICES=0", text)
 
     def test_keep_loaded_is_the_default(self):
         fake = self.start()
@@ -281,6 +292,16 @@ class ToolChatTests(ChatTestCase):
         _, text = self.run_chat(fake, ["slow"], ["/exit"])
         self.assertIn("does not report tool support", text)
         self.assertNotIn("tools", fake.chat_requests()[0])
+
+
+class GpuHintTests(unittest.TestCase):
+    def test_cuda_and_xid_failures_are_recognised(self):
+        self.assertIn("GPU or driver fault", chat._gpu_fault_hint("cudaMalloc failed"))
+        self.assertIn("GPU or driver fault", chat._gpu_fault_hint("NVRM: Xid 8"))
+
+    def test_ordinary_failures_are_left_alone(self):
+        self.assertEqual(chat._gpu_fault_hint("not enough memory to load model"), "")
+        self.assertEqual(chat._gpu_fault_hint(""), "")
 
 
 if __name__ == "__main__":

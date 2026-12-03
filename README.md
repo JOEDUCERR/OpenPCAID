@@ -12,9 +12,11 @@ Nothing the user types is sent anywhere. Apart from the model download and the
 profiler's optional reachability probe, the only outbound calls are the three
 small connection/DNS tests in the `check_network` tool; no data is sent.
 
-> Status: Phase 1 technical hardening complete (2026-12-03). Automated tests
-> pass on Linux/Python 3.14; real Windows, macOS, NVIDIA and AMD/Intel hardware
-> validation is **not tested** and is listed with exact commands in
+> Status: Phase 1 technical hardening complete (2026-12-04). Automated tests
+> pass on Ubuntu 24.04.4 with Python 3.12.3 and Ollama 0.32.14. Real Linux
+> smoke runs covered a plain chat, one read-only tool call and `--unload`.
+> Real Windows, macOS, AMD/Intel GPU and Python 3.13/3.14/3.15 validation is
+> **not tested** and is listed with exact commands in
 > [docs/PHASE1_VALIDATION.md](docs/PHASE1_VALIDATION.md). See
 > [Status and limitations](#status-and-limitations).
 >
@@ -115,6 +117,11 @@ pcaid --allow-changes "disk is full"       # offer changes, each still needs app
 pcaid --unload "check my network"          # free the model from memory afterwards
 pcaid --explain "wifi drops"               # show the full selection reasoning
 ```
+
+`--model TAG` accepts any tag Ollama already knows. If the tag is not one of the
+four tiers in `models.json`, pcaid builds a best-effort estimate from Ollama's
+own size/layer/context metadata and refuses the load when it clearly does not
+fit. The real Linux smoke runs used `--model qwen3:8b` this way.
 
 ### Flags
 
@@ -275,7 +282,7 @@ python -m unittest discover -s tests -v
 
 The suite uses a fake Ollama server, canned command output, and temporary
 folders. It does not need Ollama, a model, or internet. It currently has
-**249 tests** and runs in about two seconds.
+**272 tests** and runs in about four seconds.
 
 What is covered:
 
@@ -335,27 +342,39 @@ the transcripts; the checks are a first filter, not a grade.
 
 ## Status and limitations
 
-**Validated on real hardware (Linux, 2026-11/12; earlier prototype):**
+**Validated on real hardware (Ubuntu 24.04.4, 2026-12-04):**
 
-- A real model was downloaded through Ollama, loaded, and used to call the
-  read-only checks on an Arch Linux desktop. It identified a model process
-  using memory as a likely cause of the slowdown.
-- The Linux read-only checks ran against the real PC.
-- That run predates the Phase 1 lifecycle change: the prototype used to unload
-  and delete the model on exit. The current build deliberately keeps the cached
-  model and leaves it loaded unless `--unload` is given.
+- The selector ran against the real PC (4 x NVIDIA GTX 1080 Ti, 47 GB RAM,
+  Python 3.12.3) and chose the 9B tier from the real profile.
+- A real already-cached model (`qwen3:8b`, Ollama 0.32.14) loaded on a GPU,
+  answered a plain question, called `check_disk_space` once and reported the
+  real free space, and unloaded cleanly with `--unload` while remaining cached
+  on disk.
+- A later default run downloaded `qwen3.5:9b` (6.6 GB) and then failed to load
+  it: the second card (PCI `04:00.0`) threw Xid 31/32/8, and CUDA reported
+  devices 1-3 as unavailable. A direct CUDA probe confirmed GPU 0 still works;
+  a temporary Ollama server with `CUDA_VISIBLE_DEVICES=0` loaded both 8B and 9B
+  successfully. This is a hardware/driver fault, not a pcaid defect. See
+  `docs/PHASE1_VALIDATION.md` section 2.2.
+- Earlier prototype runs exercised the read-only checks and a real tool loop.
+  An Arch Linux run was recorded in the old notes but cannot be re-verified
+  from this workspace. Those runs predate the Phase 1 lifecycle change: the
+  current build never deletes a cached model and only unloads with `--unload`.
 
 **Phase 1 validation status:**
 
-- Automated: **249 tests pass** on Linux with Python 3.14.10. See
-  [docs/PHASE1_VALIDATION.md](docs/PHASE1_VALIDATION.md).
-- Python 3.12, 3.13 and 3.15 were **not available locally** and are **not
+- Automated: **all tests pass** on Ubuntu 24.04.4 with Python 3.12.3. See
+  [docs/PHASE1_VALIDATION.md](docs/PHASE1_VALIDATION.md) for the exact count
+  and commands.
+- Python 3.13, 3.14 and 3.15 were **not available locally** and are **not
   tested**.
-- Real Windows 11, macOS, NVIDIA, AMD and Intel hardware validation is
-  **not tested / blocked** in this environment. The exact commands to run it
-  are in `docs/PHASE1_VALIDATION.md`.
-- The local Ollama 0.40.19 server was reachable, but its model store was empty,
-  so real-model integration was **not tested** in this phase.
+- Real Windows 11, macOS, AMD and Intel GPU validation is **not tested /
+  blocked** in this environment. The exact commands to run it are in
+  `docs/PHASE1_VALIDATION.md`.
+- Real model download **was tested** (`qwen3.5:9b`, 6.6 GB). Real load, chat,
+  one read-only tool call and `--unload` were tested on the healthy GPU 0. The
+  default all-GPU path currently fails because of the faulty second card
+  (section 2.2 of the validation file).
 
 **Still waiting for a real-world check:**
 
@@ -387,6 +406,16 @@ the transcripts; the checks are a first filter, not a grade.
 - Model memory estimates and the 6-call limit are conservative first guesses.
   Tune them with the speed numbers printed after each answer and real hardware
   measurements.
+- With several GPUs, the estimate uses the largest single card, not the sum.
+  This is deliberately conservative; Ollama may still split a model across
+  cards.
+- `--unload` only knows about other pcaid sessions. Another Ollama client (the
+  Ollama app, an editor plugin, a manual `ollama run`) may be using the same
+  model, and pcaid cannot see that. Leave `--unload` off when sharing the model
+  with other tools.
+- The tier tags in `models.json` are the project's chosen Qwen3.5 family. They
+  were not present on the Phase 1 validation host; use an installed tag with
+  `--model` if a tier tag is unavailable for your Ollama version.
 - `models.json` and Qwen3.5 licensing must be confirmed before distribution.
 
 ---
@@ -416,7 +445,7 @@ pcaid/
   logbook.py            readable + JSONL session log, permissions and retention
   privacy.py            sanitize personal data and secrets
   ui.py                 plain terminal menu/confirm helpers
-tests/                  249 tests + fake Ollama
+tests/                  272 tests + fake Ollama
 evals/                  realistic issues + runner
 install/                Linux/macOS and Windows installers
 ```

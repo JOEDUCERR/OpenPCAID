@@ -21,6 +21,7 @@ the default, and --unload is the explicit opposite.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -49,6 +50,14 @@ def _pid_alive(pid: int) -> bool:
         ERROR_ACCESS_DENIED = 5
         STILL_ACTIVE = 259
         kernel32 = ctypes.windll.kernel32
+        # Declare the signatures explicitly: the default c_int return type
+        # would truncate a 64-bit HANDLE.
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p,
+                                                ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
         handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not handle:
             # Access denied means the process exists but belongs to someone else.
@@ -71,8 +80,113 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def _pid_start_time(pid: int) -> Optional[int]:
+    """An opaque process start time, to detect a reused PID.
+
+    Linux exposes it in /proc/<pid>/stat (field 22). Windows uses
+    GetProcessTimes. Other platforms return None, in which case only the PID
+    liveness check is used.
+    """
+    if pid <= 0:
+        return None
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            kernel32 = ctypes.windll.kernel32
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.GetProcessTimes.argtypes = [
+                ctypes.c_void_p, ctypes.POINTER(wintypes.FILETIME),
+                ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME),
+                ctypes.POINTER(wintypes.FILETIME),
+            ]
+            kernel32.GetProcessTimes.restype = wintypes.BOOL
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return None
+            try:
+                created = wintypes.FILETIME()
+                exited = wintypes.FILETIME()
+                kernel = wintypes.FILETIME()
+                user = wintypes.FILETIME()
+                if not kernel32.GetProcessTimes(handle, ctypes.byref(created),
+                                                ctypes.byref(exited), ctypes.byref(kernel),
+                                                ctypes.byref(user)):
+                    return None
+                return (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
+            finally:
+                kernel32.CloseHandle(handle)
+        except (AttributeError, OSError, ValueError):
+            return None
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        after_name = raw.rsplit(")", 1)[1].strip().split()
+        return int(after_name[19])  # field 22 (starttime), with field 3 at index 0
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _session_alive(entry: dict) -> bool:
+    """True only if the recorded process is alive and is the same process.
+
+    The start-time comparison stops a stale record from keeping a model
+    "in use" after the OS reuses its PID.
+    """
+    if not isinstance(entry, dict):
+        return False
+    try:
+        pid = int(entry.get("pid") or 0)
+    except (TypeError, ValueError):
+        return False
+    if not _pid_alive(pid):
+        return False
+    expected = entry.get("pid_start")
+    if expected is None:
+        return True
+    actual = _pid_start_time(pid)
+    if actual is None:
+        return True
+    try:
+        return int(expected) == actual
+    except (TypeError, ValueError):
+        return True
+
+
+def _ensure_private_dir(path: Path) -> None:
+    """Create a state folder with owner-only permissions (best effort)."""
+    try:
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def _private_file(path: Path) -> None:
+    """Owner-only permissions for registry and lock files (best effort)."""
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 def _default_state_dir() -> Path:
     return Path.home() / ".pcaid" / "state"
+
+
+@contextmanager
+def _model_lock(state_dir: Path, tag: str):
+    """Serialize check-and-download for one model across processes.
+
+    Two pcaid sessions starting together must not both pull the same tag.
+    The lock is per tag, so different models can still be prepared in parallel.
+    """
+    digest = hashlib.sha256(tag.encode("utf-8", "replace")).hexdigest()[:16]
+    with _advisory_lock(state_dir / f"model-{digest}.lock"):
+        yield
 
 
 @contextmanager
@@ -84,8 +198,16 @@ def _advisory_lock(path: Path):
     platform refuses the lock, the operation still proceeds under a best-effort
     local lock; losing a stale-session cleanup is not worth stopping a chat.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle = open(path, "a+b")
+    _ensure_private_dir(path.parent)
+    try:
+        handle = open(path, "a+b")
+    except OSError:
+        # State folder unavailable (read-only home, odd permission). The
+        # caller's operation still proceeds; only cross-process locking is
+        # lost, which is better than refusing to chat.
+        yield
+        return
+    _private_file(path)
     locked = False
     try:
         if os.name == "nt":
@@ -95,8 +217,21 @@ def _advisory_lock(path: Path):
                 handle.write(b"\0")
                 handle.flush()
             handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-            locked = True
+            # LK_LOCK only retries a few times before raising. Retry a little
+            # longer ourselves so a slow download in another process does not
+            # make the second session fail to register.
+            deadline = time.monotonic() + 30.0
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        # Give up waiting rather than fail the chat. The caller
+                        # still works; only cross-process serialization is lost.
+                        break
+                    time.sleep(0.05)
         else:
             import fcntl
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
@@ -130,6 +265,7 @@ class Lifecycle:
 
     def __post_init__(self):
         self._dir = Path(self.state_dir).expanduser() if self.state_dir else _default_state_dir()
+        _ensure_private_dir(self._dir)
         self._registry = self._dir / REGISTRY_NAME
         self._legacy_marker = self._dir / LEGACY_MARKER_NAME
         self.session_id: Optional[str] = None
@@ -161,7 +297,9 @@ class Lifecycle:
             self._dir.mkdir(parents=True, exist_ok=True)
             temporary = self._registry.with_suffix(".tmp")
             temporary.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
+            _private_file(temporary)
             os.replace(temporary, self._registry)
+            _private_file(self._registry)
         except OSError:
             pass  # cleanup/state is best effort; it must not stop the session
 
@@ -186,6 +324,7 @@ class Lifecycle:
         entry = {
             "tag": tag,
             "pid": os.getpid(),
+            "pid_start": _pid_start_time(os.getpid()),
             "started": time.time(),
         }
 
@@ -194,7 +333,7 @@ class Lifecycle:
             # Opportunistically drop records whose process is gone. This is
             # state cleanup only: it never deletes a model or unloads one.
             stale = [key for key, value in data["sessions"].items()
-                     if key != self.session_id and not _pid_alive(int(value.get("pid") or 0))]
+                     if key != self.session_id and not _session_alive(value)]
             for key in stale:
                 data["sessions"].pop(key, None)
 
@@ -222,8 +361,9 @@ class Lifecycle:
         return [
             value for key, value in data.get("sessions", {}).items()
             if key != self.session_id
+            and isinstance(value, dict)
             and value.get("tag") == tag
-            and _pid_alive(int(value.get("pid") or 0))
+            and _session_alive(value)
         ]
 
     def in_use(self, tag: str) -> bool:
@@ -247,7 +387,7 @@ class Lifecycle:
         def mutate(data: dict) -> None:
             nonlocal stale_count
             for key, value in list(data["sessions"].items()):
-                if not _pid_alive(int(value.get("pid") or 0)):
+                if not _session_alive(value):
                     data["sessions"].pop(key, None)
                     stale_count += 1
 
@@ -292,33 +432,37 @@ class Lifecycle:
 
         The model is cached persistently. `prepare` never removes it.
         """
-        if self.client.has_model(tag):
-            self._register(tag)
-            self._record("model_present", tag=tag)
-            return False
-        if not allow_download:
-            raise OllamaError(
-                f"The model {tag} is not downloaded and downloads are disabled."
-            )
+        # Serialize check-and-download per tag. Another pcaid process may be
+        # downloading the same model right now; without this lock both would
+        # pull it and one could see a half-written state.
+        with _model_lock(self._dir, tag):
+            if self.client.has_model(tag):
+                self._register(tag)
+                self._record("model_present", tag=tag)
+                return False
+            if not allow_download:
+                raise OllamaError(
+                    f"The model {tag} is not downloaded and downloads are disabled."
+                )
 
-        size = f" (about {expected_gb:.1f} GB)" if expected_gb else ""
-        self.out(f"Downloading {tag}{size}. This happens once and it is kept for next time...")
-        self._record("model_download_start", tag=tag)
-        try:
-            self.client.pull(tag, on_progress=self._show_progress)
-        except OllamaError as exc:
-            self._record("model_download_failed", tag=tag, error=str(exc))
-            raise OllamaError(
-                f"Could not download {tag}: {exc}\n"
-                "If the PC is offline, try a smaller model (--light) or connect to the "
-                "internet first."
-            ) from exc
-        if not self.client.has_model(tag):
-            raise OllamaError(f"The download of {tag} finished, but Ollama does not list it.")
-        self._register(tag)
-        self._record("model_download_done", tag=tag, persistent=True)
-        self.out(f"{tag} is downloaded and will be kept for next time.")
-        return True
+            size = f" (about {expected_gb:.1f} GB)" if expected_gb else ""
+            self.out(f"Downloading {tag}{size}. This happens once and it is kept for next time...")
+            self._record("model_download_start", tag=tag)
+            try:
+                self.client.pull(tag, on_progress=self._show_progress)
+            except OllamaError as exc:
+                self._record("model_download_failed", tag=tag, error=str(exc))
+                raise OllamaError(
+                    f"Could not download {tag}: {exc}\n"
+                    "If the PC is offline, try a smaller model (--light) or connect to the "
+                    "internet first."
+                ) from exc
+            if not self.client.has_model(tag):
+                raise OllamaError(f"The download of {tag} finished, but Ollama does not list it.")
+            self._register(tag)
+            self._record("model_download_done", tag=tag, persistent=True)
+            self.out(f"{tag} is downloaded and will be kept for next time.")
+            return True
 
     # -- finish -------------------------------------------------------------
 

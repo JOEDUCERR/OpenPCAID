@@ -56,6 +56,10 @@ class ChangePreview:
     undo: str = ""              # how to undo it, or why it cannot be undone
     warning: str = ""           # extra risk note
     scope: str = ""             # what exactly will be touched (real data)
+    # Opaque, tool-specific plan built while the preview is shown. The toolbox
+    # hands it back to the handler so an approved change executes exactly the
+    # targets the user saw, not a fresh scan taken after approval (TOCTOU).
+    plan: object = None
 
 
 @dataclass(frozen=True)

@@ -12,7 +12,8 @@ import unittest
 from unittest import mock
 
 from pcaid.ollama_client import (ChatChunk, ChatStats, OllamaClient, OllamaError,
-                                 ToolCall, parse_version, version_at_least)
+                                 ToolCall, _capability_list, _tool_calls_from,
+                                 parse_version, version_at_least)
 from fake_ollama import FakeOllama
 
 MESSAGES = [{"role": "user", "content": "hi"}]
@@ -226,6 +227,30 @@ class ClientTests(unittest.TestCase):
         client = OllamaClient(f"http://127.0.0.1:{port}")
         with self.assertRaisesRegex(OllamaError, "Is Ollama running"):
             client.version()
+
+    # -- malformed replies --
+    def test_capabilities_must_be_a_list_of_strings(self):
+        self.assertEqual(_capability_list({"capabilities": "tools"}), [])
+        self.assertEqual(_capability_list({"capabilities": ["tools", 3, "vision"]}),
+                         ["tools", "vision"])
+        self.assertEqual(_capability_list({}), [])
+
+    def test_tool_calls_tolerate_malformed_shapes(self):
+        self.assertEqual(
+            _tool_calls_from({"tool_calls": {"function": {
+                "name": "probe", "arguments": '{"days": 7}'}}}),
+            [ToolCall("probe", {"days": 7})],
+        )
+        self.assertEqual(_tool_calls_from({"tool_calls": "not a list"}), [])
+        self.assertEqual(_tool_calls_from({"tool_calls": [{"function": {}}]}), [])
+        self.assertEqual(_tool_calls_from({"tool_calls": [None, 4]}), [])
+
+    def test_model_details_finds_a_tag(self):
+        fake, client = self.start()
+        details = client.model_details("qwen3.5:4b")
+        self.assertIsNotNone(details)
+        self.assertEqual(details.get("name"), "qwen3.5:4b")
+        self.assertIsNone(client.model_details("ghost:1b"))
 
     # -- privacy guards --
     def test_refuses_addresses_that_are_not_this_pc(self):

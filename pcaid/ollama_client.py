@@ -115,6 +115,14 @@ def _stats_from(event: dict) -> ChatStats:
     )
 
 
+def _capability_list(info: dict) -> list:
+    """Return a clean list of capability strings from an /api/show reply."""
+    capabilities = (info or {}).get("capabilities")
+    if not isinstance(capabilities, list):
+        return []
+    return [str(item) for item in capabilities if isinstance(item, str)]
+
+
 def _tool_calls_from(message: dict) -> list:
     """Turn Ollama's tool_calls into ToolCall objects.
 
@@ -122,8 +130,17 @@ def _tool_calls_from(message: dict) -> list:
     models send a JSON string instead; accept both rather than crash.
     """
     calls = []
-    for raw in message.get("tool_calls") or []:
-        function = (raw or {}).get("function") or {}
+    raw_calls = message.get("tool_calls")
+    if isinstance(raw_calls, dict):
+        raw_calls = [raw_calls]
+    if not isinstance(raw_calls, list):
+        return calls
+    for raw in raw_calls:
+        if not isinstance(raw, dict):
+            continue
+        function = raw.get("function") or {}
+        if not isinstance(function, dict):
+            continue
         name = function.get("name")
         if not name:
             continue
@@ -239,7 +256,24 @@ class OllamaClient:
     def list_models(self) -> list:
         """Names of the models downloaded on this PC."""
         models = self._get_json("/api/tags").get("models") or []
-        return [str(entry.get("name")) for entry in models]
+        if not isinstance(models, list):
+            return []
+        return [str(entry.get("name")) for entry in models
+                if isinstance(entry, dict) and entry.get("name")]
+
+    def model_details(self, tag: str) -> Optional[dict]:
+        """The /api/tags entry for a tag, or None if it is not downloaded."""
+        models = self._get_json("/api/tags").get("models") or []
+        if not isinstance(models, list):
+            return None
+        wanted = {tag} if ":" in tag else {tag, tag + ":latest"}
+        for entry in models:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name") or entry.get("model")
+            if name in wanted:
+                return entry
+        return None
 
     def has_model(self, tag: str) -> bool:
         # 'qwen3' and 'qwen3:latest' are the same model.
@@ -260,10 +294,11 @@ class OllamaClient:
         Only then is it safe (and useful) to send an explicit think=False.
         """
         info = self.show(model)
-        if "thinking" not in (info.get("capabilities") or []):
+        if "thinking" not in _capability_list(info):
             return False
-        values = (info.get("thinking") or {}).get("values")
-        return values is None or False in values
+        thinking = info.get("thinking")
+        values = thinking.get("values") if isinstance(thinking, dict) else None
+        return values is None or (isinstance(values, list) and False in values)
 
     def supports_tools(self, model: str) -> bool:
         """True if Ollama reports the model as able to call tools."""
@@ -271,13 +306,22 @@ class OllamaClient:
             info = self.show(model)
         except OllamaError:
             return False
-        return "tools" in (info.get("capabilities") or [])
+        return "tools" in _capability_list(info)
 
     def running_context(self, model: str) -> Optional[int]:
         """Context size (tokens) the loaded model is actually running with."""
-        for entry in self._get_json("/api/ps").get("models") or []:
+        models = self._get_json("/api/ps").get("models") or []
+        if not isinstance(models, list):
+            return None
+        for entry in models:
+            if not isinstance(entry, dict):
+                continue
             if model in (entry.get("name"), entry.get("model")):
-                return entry.get("context_length")
+                value = entry.get("context_length")
+                try:
+                    return int(value) if value is not None else None
+                except (TypeError, ValueError):
+                    return None
         return None
 
     def preload(self, model: str, num_ctx: int, keep_alive: str = "30m") -> None:

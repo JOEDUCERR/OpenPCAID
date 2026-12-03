@@ -6,16 +6,46 @@ Run from the project root:
 """
 import json
 import os
+import stat
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 
 from pcaid.ollama_client import OllamaClient, OllamaError
-from pcaid.runtime import Lifecycle
+from pcaid.runtime import Lifecycle, _pid_start_time
 from fake_ollama import FakeOllama
 
 MODEL = "qwen3.5:4b"
+
+
+class _StubClient:
+    """Minimal lifecycle client for concurrency tests (no HTTP server)."""
+
+    def __init__(self):
+        self.models = set()
+        self.pulls = []
+        self.pull_started = threading.Event()
+        self.release = threading.Event()
+        self.block_pull = False
+        self._lock = threading.Lock()
+
+    def has_model(self, tag):
+        with self._lock:
+            return tag in self.models
+
+    def pull(self, tag, on_progress=None):
+        with self._lock:
+            self.pulls.append(tag)
+        self.pull_started.set()
+        if self.block_pull:
+            self.release.wait(timeout=5)
+        with self._lock:
+            self.models.add(tag)
+
+    def unload(self, tag):
+        pass
 
 
 class RuntimeTests(unittest.TestCase):
@@ -178,6 +208,67 @@ class RuntimeTests(unittest.TestCase):
         life.prepare(MODEL)
         self.assertEqual(len(self.registry()["sessions"]), 1)
         self.assertFalse((self.state_dir / "sessions.tmp").exists())
+
+    def test_two_sessions_prepare_the_same_model_only_once(self):
+        client = _StubClient()
+        client.block_pull = True
+        first = Lifecycle(client, state_dir=str(self.state_dir), out=lambda text: None)
+        second = Lifecycle(client, state_dir=str(self.state_dir), out=lambda text: None)
+        results = {}
+
+        def run(life, key):
+            results[key] = life.prepare(MODEL)
+
+        one = threading.Thread(target=run, args=(first, "first"))
+        one.start()
+        self.assertTrue(client.pull_started.wait(timeout=2))
+        two = threading.Thread(target=run, args=(second, "second"))
+        two.start()
+        time.sleep(0.1)
+        self.assertEqual(len(client.pulls), 1, "the second session started a second pull")
+        client.release.set()
+        one.join(timeout=5)
+        two.join(timeout=5)
+        self.assertEqual(len(client.pulls), 1)
+        self.assertEqual(sorted(results.values()), [False, True])
+
+    def test_reused_pid_is_not_treated_as_a_live_session(self):
+        _, client = self.start()
+        actual_start = _pid_start_time(os.getpid())
+        if actual_start is None:
+            self.skipTest("this platform does not expose a process start time")
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "sessions.json").write_text(json.dumps({
+            "sessions": {
+                "reused": {"tag": MODEL, "pid": os.getpid(),
+                           "pid_start": actual_start + 1, "started": time.time()},
+            }
+        }), encoding="utf-8")
+        life = self.lifecycle(client)
+        self.assertFalse(life.in_use(MODEL))
+        life.sweep_orphans()
+        self.assertFalse(self.registry()["sessions"])
+
+    def test_state_folder_is_owner_only(self):
+        if os.name == "nt":
+            self.skipTest("POSIX permission bits are not meaningful on Windows")
+        _, client = self.start()
+        self.lifecycle(client)
+        mode = stat.S_IMODE(self.state_dir.stat().st_mode)
+        self.assertEqual(mode, 0o700)
+
+    def test_registry_and_lock_files_are_owner_only(self):
+        if os.name == "nt":
+            self.skipTest("POSIX permission bits are not meaningful on Windows")
+        _, client = self.start()
+        life = self.lifecycle(client)
+        life.prepare(MODEL)
+        registry = self.state_dir / "sessions.json"
+        self.assertEqual(stat.S_IMODE(registry.stat().st_mode), 0o600)
+        locks = list(self.state_dir.glob("*.lock"))
+        self.assertTrue(locks)
+        for path in locks:
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
 
 if __name__ == "__main__":

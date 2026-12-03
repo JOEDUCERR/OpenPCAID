@@ -38,7 +38,7 @@ from .profiler import collect_profile, summarize
 from .prompts import build_system_prompt
 from .runtime import Lifecycle
 from .selector import (assess_model, find_model, format_selection, load_models,
-                       select_model)
+                       select_model, spec_from_ollama)
 from .session import (DEFAULT_MAX_TOOL_CALLS, DEFAULT_NUM_CTX, MessageTooLong,
                       Notice, Session, SessionStats, ToolDone, ToolStart)
 from .toolbox import ToolContext, Toolbox
@@ -134,6 +134,27 @@ def _ladder() -> str:
             "is planned for a later version.")
 
 
+_GPU_FAULT_WORDS = ("cuda", "gpu", "device(s) is/are busy", "xid", "nvidia")
+
+
+def _gpu_fault_hint(message: str) -> str:
+    """A short hint when a model load fails because of the GPU or driver.
+
+    pcaid talks to Ollama over HTTP, so it cannot repair a faulted card. The
+    hint keeps the raw Ollama error useful without implying pcaid caused it.
+    """
+    lowered = (message or "").lower()
+    if not any(word in lowered for word in _GPU_FAULT_WORDS):
+        return ""
+    return ("This looks like a GPU or driver fault, not a pcaid problem.\n"
+            "  - Check the cards: nvidia-smi\n"
+            "  - Check for Xid faults: journalctl -k | grep -i xid\n"
+            "  - If a card reports Xid errors, reboot; if they return, that card "
+            "may be failing.\n"
+            "  - To keep working now, tell Ollama to use a healthy card "
+            "(for example CUDA_VISIBLE_DEVICES=0) and restart it.")
+
+
 def _pick_model(args: argparse.Namespace, profile: dict, console: Console):
     """Return (tag, ModelSpec or None). Prints the choice and reasons."""
     models, settings = load_models()
@@ -158,8 +179,8 @@ def _pick_model(args: argparse.Namespace, profile: dict, console: Console):
         else:
             console.line("Model:", f"{args.model} (chosen with --model; not a listed tier)")
             console.print(console.yellow(
-                "  warning: this tag is not in models.json, so pcaid cannot "
-                "preflight its memory use."
+                "  warning: this tag is not in models.json; pcaid will try to "
+                "preflight it from Ollama's own metadata before loading it."
             ))
         return args.model, spec
 
@@ -177,6 +198,54 @@ def _pick_model(args: argparse.Namespace, profile: dict, console: Console):
     if args.explain:
         console.print(format_selection(selection, show_table=True))
     return selection.model.ollama_tag, selection.model
+
+
+def _preflight_custom_model(client: OllamaClient, tag: str, profile: dict,
+                            context_tokens: int, console: Console):
+    """Best-effort memory check for an --model tag that is not in models.json.
+
+    Returns (spec_or_None, may_continue). Ollama's /api/tags gives the on-disk
+    size and /api/show gives the layer/head/context metadata. If either is
+    unavailable we warn and continue: refusing every custom tag would break
+    the documented escape hatch for models already on the PC.
+    """
+    try:
+        details = client.model_details(tag)
+    except OllamaError as exc:
+        console.print(console.yellow(
+            f"  warning: could not read {tag} from Ollama for a preflight ({exc})."))
+        return None, True
+    if details is None:
+        console.print(console.yellow(
+            f"  warning: {tag} is not downloaded yet, so its size is unknown; "
+            "the memory preflight cannot run."))
+        return None, True
+
+    show_info = {}
+    try:
+        show_info = client.show(tag)
+    except OllamaError:
+        pass  # size alone still lets us estimate the weights
+    spec = spec_from_ollama(tag, details, show_info)
+    if spec is None:
+        console.print(console.yellow(
+            f"  warning: Ollama did not report a usable size for {tag}; "
+            "the memory preflight cannot run."))
+        return None, True
+
+    _models, settings = load_models()
+    assessment = assess_model(spec, profile=profile, settings=settings,
+                              context_tokens=context_tokens)
+    if not assessment.possible:
+        console.print(console.red(
+            f"{tag} cannot run on this PC: {assessment.problem}"))
+        console.print(_ladder())
+        return None, False
+    if assessment.outcome != "recommended":
+        console.print(console.yellow("  warning: " + assessment.problem))
+    console.print(console.dim(
+        f"  preflight: {assessment.memory.describe()} (from Ollama metadata; estimated)"))
+    return spec, True
 
 
 def _resolve_thinking(client: OllamaClient, tag: str, wanted: str, console: Console) -> Optional[bool]:
@@ -368,6 +437,11 @@ def main(argv: Optional[list] = None) -> int:
     try:
         console.print(console.bold("pcaid") + console.dim(" - local PC troubleshooting"))
         console.print(console.dim("Everything stays on this PC. Type /help for commands."))
+        if args.show_tool_output:
+            console.print(console.yellow(
+                "Note: --show-tool-output prints check results to this terminal. They are "
+                "sanitized, but can still contain private details; do not paste them into "
+                "a public issue."))
 
         console.print("\nChecking this PC...")
         profile = collect_profile(check_network=not args.no_network)
@@ -394,6 +468,17 @@ def main(argv: Optional[list] = None) -> int:
         logbook.event("ollama_version", version=compatibility.version,
                       supports_capabilities=compatibility.supports_capabilities)
 
+        # An --model tag outside models.json still gets a hardware check when
+        # Ollama already knows its size. This happens before any download or
+        # load, so a too-large tag is refused with an explanation instead of
+        # an out-of-memory crash.
+        if spec is None:
+            spec, may_continue = _preflight_custom_model(
+                client, tag, profile, args.ctx, console)
+            if not may_continue:
+                logbook.event("no_model", tag=tag, reason="custom preflight failed")
+                return 1
+
         lifecycle = Lifecycle(
             client,
             unload=args.unload,
@@ -414,9 +499,22 @@ def main(argv: Optional[list] = None) -> int:
             )
         except OllamaError as exc:
             console.print(console.red(f"\nError: {exc}"))
+            hint = _gpu_fault_hint(str(exc))
+            if hint:
+                console.print(console.yellow(hint))
             console.print(_ladder())
             logbook.event("model_unavailable", tag=tag, error=str(exc))
             return 1
+
+        # A custom tag that was not downloaded during the first preflight can
+        # now be checked before it is loaded. The model stays cached even if
+        # the check refuses it; pcaid never deletes an Ollama model.
+        if spec is None:
+            spec, may_continue = _preflight_custom_model(
+                client, tag, profile, args.ctx, console)
+            if not may_continue:
+                logbook.event("no_model", tag=tag, reason="custom preflight failed after download")
+                return 1
 
         try:
             think = _resolve_thinking(client, tag, args.think, console)
@@ -482,6 +580,9 @@ def main(argv: Optional[list] = None) -> int:
             client.preload(tag, args.ctx)
         except OllamaError as exc:
             console.print(console.red(f"Error: could not load the model: {exc}"))
+            hint = _gpu_fault_hint(str(exc))
+            if hint:
+                console.print(console.yellow(hint))
             return 1
         console.print(f"Model ready ({time.monotonic() - started:.0f}s).")
         if toolbox is None:

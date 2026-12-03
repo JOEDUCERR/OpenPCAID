@@ -27,13 +27,27 @@ class SanitizeTests(unittest.TestCase):
         self.assertIn("10.0.26200", sanitize("Windows 10.0.26200"))
 
     def test_user_and_host_names_are_removed(self):
-        user = getpass.getuser()
-        host = socket.gethostname()
-        text = sanitize(f"user {user} on {host} ran it")
-        if len(user) >= 3:
-            self.assertNotIn(user, text)
-        if len(host) >= 3:
-            self.assertNotIn(host, text)
+        with mock.patch("pcaid.privacy.getpass.getuser", return_value="alice-user"), \
+                mock.patch("pcaid.privacy.socket.gethostname", return_value="alice-laptop"), \
+                mock.patch("pcaid.privacy.socket.getfqdn", return_value="alice-laptop.lan"):
+            text = sanitize("user alice-user on alice-laptop ran it")
+        self.assertNotIn("alice-user", text)
+        self.assertNotIn("alice-laptop", text)
+
+    def test_common_os_names_are_not_treated_as_host_names(self):
+        with mock.patch("pcaid.privacy.socket.gethostname", return_value="ubuntu"), \
+                mock.patch("pcaid.privacy.socket.getfqdn", return_value="ubuntu"):
+            text = sanitize("Ubuntu 24.04.4 LTS is running")
+        self.assertIn("Ubuntu 24.04.4 LTS", text)
+
+    def test_version_numbers_after_a_version_word_are_kept(self):
+        self.assertIn("Python 3.12.3.1", sanitize("Python 3.12.3.1 was used"))
+        self.assertIn("1.2.3.4", sanitize("build 1.2.3.4"))
+
+    def test_root_home_paths_are_removed(self):
+        text = sanitize("config is /root/.config/app and /var/root/Library/x")
+        self.assertNotIn("/root/.config", text)
+        self.assertNotIn("/var/root", text)
 
     def test_extra_private_values(self):
         self.assertNotIn("MySecretDevice", sanitize("device MySecretDevice", ["MySecretDevice"]))

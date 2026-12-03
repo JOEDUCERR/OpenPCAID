@@ -57,6 +57,10 @@ class ToolContext:
     asker: Optional[Callable[[str, list], str]] = None
     allow_changes: bool = False       # read-only unless the user opted in
     show_changes: bool = True
+    # Set by Toolbox.run to the plan returned by the preview that the user
+    # actually approved. Handlers that support it must execute this plan and
+    # never rescan after approval.
+    approved_plan: object = None
 
 
 @dataclass
@@ -311,6 +315,10 @@ class Toolbox:
         self._log("tool_start", tool=name, tier=tier,
                   arguments=redact_value(normalized))
         started = time.monotonic()
+        # Bind the handler to the plan the user just approved. A handler that
+        # rescans the filesystem here would open a time-of-check/time-of-use
+        # gap between the preview and the change.
+        self.context.approved_plan = getattr(preview, "plan", None) if preview else None
         try:
             output = tool.handler(normalized, self.context)
             if output is None:
@@ -330,6 +338,7 @@ class Toolbox:
             result.ok = False
             result.content = "Error: " + sanitize(f"{type(exc).__name__}: {exc}")
         finally:
+            self.context.approved_plan = None
             result.seconds = time.monotonic() - started
 
         self._log(

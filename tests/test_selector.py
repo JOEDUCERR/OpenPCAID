@@ -9,9 +9,10 @@ import unittest
 
 from pcaid.profiler import collect_profile
 from pcaid.selector import (OUTCOME_CAN_RUN, OUTCOME_NOT_RECOMMENDED,
-                            OUTCOME_RECOMMENDED, ModelSettings, Selection,
-                            assess_model, estimate_memory, find_model,
-                            load_models, read_capacity, select_model)
+                            OUTCOME_RECOMMENDED, ModelSettings, ModelSpec,
+                            Selection, architecture_kv_bytes, assess_model,
+                            estimate_memory, find_model, load_models,
+                            read_capacity, select_model, spec_from_ollama)
 
 MODELS, SETTINGS = load_models()
 HEADROOM = SETTINGS.disk_headroom_gb
@@ -213,6 +214,70 @@ class ContextTests(unittest.TestCase):
         self.assertLessEqual(result.memory.context_tokens, model.max_context_tokens)
         self.assertEqual(result.outcome, OUTCOME_CAN_RUN)
         self.assertIn("maximum", result.problem)
+        self.assertTrue(result.memory.clamped)
+
+    def test_a_clamped_context_is_reported_as_a_warning(self):
+        result = choose(make_profile(free_ram=32, total_ram=64), ctx=2_000_000)
+        self.assertTrue(any("clamp" in warning for warning in result.warnings))
+
+
+class ArchitectureTests(unittest.TestCase):
+    def test_kv_bytes_are_computed_from_architecture(self):
+        model = find_model(MODELS, "qwen3.5:4b")
+        expected = 2 * 8 * 4 * 256 * 2  # K+V * full layers * kv heads * head dim * bytes
+        self.assertEqual(architecture_kv_bytes(model.architecture), expected)
+        self.assertEqual(model.kv_bytes_per_token, expected)
+
+    def test_missing_architecture_falls_back_to_the_precomputed_value(self):
+        model = ModelSpec(id="x", name="x", ollama_tag="x", download_gb=1.0,
+                          architecture={"kv_bytes_per_token": 999})
+        self.assertEqual(model.kv_bytes_per_token, 999)
+
+    def test_unknown_metadata_uses_the_conservative_default(self):
+        model = ModelSpec(id="x", name="x", ollama_tag="x", download_gb=1.0)
+        cap = read_capacity(make_profile(free_ram=32, total_ram=64))
+        estimate = estimate_memory(model, cap, 1024, SETTINGS)
+        expected = (SETTINGS.default_kv_kib_per_token * 1024 * 1024) / (1024 ** 3)
+        self.assertAlmostEqual(estimate.kv_cache_gb, expected, places=6)
+
+
+class GpuCapacityTests(unittest.TestCase):
+    def test_multiple_gpus_use_the_best_single_card_not_the_sum(self):
+        # pcaid's estimate is conservative: it does not assume a model is
+        # split across several cards, so two 8 GB cards are treated as 8 GB.
+        cap = read_capacity(make_profile(
+            free_ram=16, total_ram=32,
+            gpus=[gpu("NVIDIA", 8.0, free_gb=8.0),
+                  gpu("NVIDIA", 8.0, free_gb=8.0)]))
+        self.assertEqual(cap.vram_gb, 8.0)
+        self.assertEqual(cap.vram_free_gb, 8.0)
+
+    def test_high_vram_usage_falls_back_to_ram(self):
+        result = choose(make_profile(
+            free_ram=16.0, total_ram=32.0,
+            gpus=[gpu("NVIDIA", 12.0, free_gb=1.0)]))
+        self.assertNotEqual(result.assessments[-1].memory.mode, "gpu")
+
+
+class CustomTagTests(unittest.TestCase):
+    def test_spec_is_built_from_ollama_metadata(self):
+        details = {"size": 5 * 1024 ** 3,
+                   "details": {"family": "qwen3", "context_length": 40960}}
+        show = {"model_info": {
+            "qwen3.block_count": 36,
+            "qwen3.attention.head_count_kv": 8,
+            "qwen3.attention.key_length": 128,
+            "qwen3.context_length": 40960,
+        }}
+        spec = spec_from_ollama("qwen3:8b", details, show)
+        self.assertIsNotNone(spec)
+        self.assertAlmostEqual(spec.weights_gb, 4.75, places=2)
+        self.assertEqual(spec.max_context_tokens, 40960)
+        self.assertEqual(spec.kv_bytes_per_token, 2 * 36 * 8 * 128 * 2)
+
+    def test_a_tag_without_a_known_size_is_not_guessed(self):
+        self.assertIsNone(spec_from_ollama("mystery", {}))
+        self.assertIsNone(spec_from_ollama("mystery", {"size": 0}))
 
 
 class WarningTests(unittest.TestCase):

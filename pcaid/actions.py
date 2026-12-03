@@ -84,7 +84,12 @@ def _flush_dns_preview(family: str) -> ChangePreview:
 # ---------------------------------------------------------------------------
 
 def temp_roots() -> list:
-    """User temp folders. Never the system-wide roots unless that is the user's temp."""
+    """Temporary folders for this session.
+
+    On Windows these are the per-user TEMP/TMP folders. On Linux and macOS
+    this is the system temp folder (often /tmp), which is shared: the scan
+    below only ever offers files owned by the current user.
+    """
     candidates = []
     if platform.system() == "Windows":
         for value in (os.environ.get("TEMP"), os.environ.get("TMP"),
@@ -117,8 +122,24 @@ def _is_within(path: Path, root: Path) -> bool:
         return False
 
 
+def _owned_by_current_user(info) -> bool:
+    """True only for files this user owns (POSIX). Windows has no st_uid.
+
+    /tmp is world-writable on Linux and macOS, so without this check an
+    unprivileged cleanup could try to delete another user's files. The kernel
+    would usually refuse, but the preview must not even offer them.
+    """
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is None:
+        return True
+    try:
+        return int(info.st_uid) == int(geteuid())
+    except (AttributeError, TypeError, ValueError):
+        return True
+
+
 def _scan_temp(days: int, max_mb: int) -> tuple:
-    """Find deletable files: regular, not links, older than `days`, under max_mb.
+    """Find deletable files: regular, not links, owned by us, older than `days`.
 
     Each result also carries its temp root, so deletion can stay inside that
     root even if the tree changes between the scan and the delete.
@@ -148,6 +169,8 @@ def _scan_temp(days: int, max_mb: int) -> tuple:
                 except OSError:
                     continue
                 if not stat.S_ISREG(info.st_mode):
+                    continue
+                if not _owned_by_current_user(info):
                     continue
                 if info.st_mtime > cutoff or info.st_size <= 0:
                     continue
@@ -266,14 +289,25 @@ def _rmdir_candidate(root: Path, folder: Path) -> bool:
         return False
 
 
-def _clear_temp(arguments: dict, _context: ToolContext) -> str:
+def _clear_temp(arguments: dict, context: ToolContext) -> str:
     days = int(arguments.get("days", 7))
     max_mb = int(arguments.get("max_mb", 500))
-    found, total = _scan_temp(days, max_mb)
+
+    # The toolbox passes the plan built for the preview the user approved.
+    # Execute exactly that list: a fresh scan here would delete files the user
+    # never saw if one appeared between the preview and the yes.
+    plan = getattr(context, "approved_plan", None)
+    if isinstance(plan, dict) and "found" in plan:
+        found = list(plan["found"])
+        roots = {str(root) for root in plan.get("roots", ())}
+    else:
+        # Direct calls (for example a unit test or a future caller that does
+        # not show a preview) still work, but the normal path always binds.
+        found, _total = _scan_temp(days, max_mb)
+        roots = {str(root) for root in temp_roots()}
     if not found:
         return f"No temporary files older than {days} days were found (or they are in use)."
 
-    roots = {str(root) for root in temp_roots()}
     removed = 0
     removed_bytes = 0
     failed = 0
@@ -304,27 +338,40 @@ def _clear_temp_preview(arguments: dict) -> ChangePreview:
     days = int(arguments.get("days", 7))
     max_mb = int(arguments.get("max_mb", 500))
     roots = temp_roots()
+    plan = None
     try:
         found, total = _scan_temp(days, max_mb)
-        detail = (f"About {len(found)} file(s), {total / 1024 ** 2:.1f} MB, in the user "
-                  f"temporary folder(s). Files newer than {days} days stay.")
+        detail = (f"This will delete {len(found)} regular file(s), {total / 1024 ** 2:.1f} MB, "
+                  f"owned by you and older than {days} days, up to the {max_mb} MB limit. "
+                  f"Newer files and files owned by other users stay. On Linux/macOS the "
+                  f"temp folder is shared, so the ownership check matters.")
         scope = ", ".join(str(root) for root in roots) or "no temp folder found"
         if found:
             ages = [max(0.0, (time.time() - item[3]) / 86400) for item in found]
             detail += (f" Oldest selected file: about {max(ages):.0f} days old; "
                        f"newest selected file: about {min(ages):.0f} days old.")
+        # Bind the exact previewed list. The handler will not rescan.
+        plan = {"found": tuple(found), "roots": tuple(roots),
+                "days": days, "max_mb": max_mb}
     except Exception:
-        detail = f"Files older than {days} days in the user temporary folder(s), up to {max_mb} MB."
+        detail = (f"Files older than {days} days in the user temporary folder(s), up to "
+                  f"{max_mb} MB. The list could not be read in advance; nothing will be "
+                  f"deleted unless a fresh list can be shown and approved.")
         scope = ", ".join(str(root) for root in roots) or "temp folder unavailable"
+        # Fail closed: bind an empty list so the handler cannot rescan and
+        # delete files the user never saw.
+        plan = {"found": (), "roots": tuple(roots), "days": days, "max_mb": max_mb}
     return ChangePreview(
         action=f"Delete temporary files older than {days} days (up to {max_mb} MB).",
         detail=detail,
         scope=scope,
         undo=("Deleted temporary files cannot be restored. They are recreated by programs "
               "when needed; no documents or program files are included."),
-        warning=("Only regular files inside the user temp folder are touched; symlinks, "
-                 "folders and the temp root itself are never deleted. Close programs that "
-                 "are doing important work first; a file in use is skipped."),
+        warning=("Only regular files you own inside the user temp folder are touched; "
+                 "symlinks, folders, the temp root itself and other users' files are never "
+                 "deleted. Close programs that are doing important work first; a file in "
+                 "use is skipped."),
+        plan=plan,
     )
 
 

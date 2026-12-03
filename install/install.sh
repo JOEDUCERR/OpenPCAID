@@ -47,6 +47,6 @@ echo
 echo "Next:"
 echo "  1. Start Ollama if it is not already running."
 echo "  2. Run: pcaid --explain \"describe your problem\""
-echo "     (the chat downloads the chosen model, then removes it on exit)"
+echo "     (the model is downloaded once and cached; use --unload to free memory)"
 echo
 echo "Tests: cd \"$ROOT\" && python3 -m unittest discover -s tests -v"

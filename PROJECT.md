@@ -1,6 +1,6 @@
 # PROJECT.md: pcaid (working name)
 
-_Last updated: 2026-12-03_
+_Last updated: 2026-12-04_
 
 > Update rule: this file is updated at the end of **every** completed piece of work
 > (new file, change, test result, decision). Newest log entry goes first.
@@ -48,7 +48,7 @@ IT experience.
 | Selection ignores the issue text for now | Proposed |
 | Only NVIDIA GPUs and Apple Silicon count as acceleration; AMD/Intel ignored | Done |
 | Standard library only | Done |
-| Python 3.12+ (stable releases) | Done; 3.14 tested locally, 3.12/3.13/3.15 NOT TESTED |
+| Python 3.12+ (stable releases) | Done; 3.12.3 tested locally, 3.13/3.14/3.15 NOT TESTED |
 | No host name, user name, serials, IP/MAC, e-mail, secrets or file paths sent to the model | Done |
 | Ollama client talks only to this PC and ignores system proxy settings | Done |
 | Ollama 0.6.4+ required for capability reporting; older versions get advice-only mode with a warning | Done (fake-server tested) |
@@ -81,7 +81,7 @@ IT experience.
 | Crash safety: stale session records are removed under an OS lock; no model is deleted | Done |
 | `--keep` and `--keep-loaded` are accepted as deprecated no-ops | Done |
 | Automatic model download through the local Ollama API | Done |
-| One real model run on Arch Linux (earlier prototype); Phase 1 hardware matrix still needed | Known gap |
+| Phase 1 real Linux smoke runs done (chat, read-only tool call, `--unload`); Windows/macOS/AMD/Intel and Python 3.13/3.14/3.15 still needed | Known gap |
 | Weak-PC fallback ladder: no-AI runbooks, tiny model, remote model on LAN, offline model from USB | Proposed (only `--light` / `--model` advice exists) |
 | Prototype on Ollama behind a runtime interface; later swap to llama.cpp in a temp folder | Proposed |
 
@@ -148,7 +148,7 @@ Commands (from the project root):
   - Inside the chat: `/help`, `/info`, `/tools`, `/system`, `/log`, `/reset`, `/exit`
 - `python -m pcaid.profiler` (summary), `--json`, `--no-network`
 - `python -m pcaid.selector` (probe this PC, auto), `--light`, `--heavy`, `--ctx N`, `--table`, `--profile FILE`
-- `python -m unittest discover -s tests -v` (249 tests, about two seconds)
+- `python -m unittest discover -s tests -v` (272 tests, about four seconds)
 - `python -m evals.run_evals --model qwen3.5:4b` (real model required)
 
 ## 6. Selector rules (current)
@@ -238,27 +238,33 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
 - After the step-3 fixes the owner reported: it analyzes the issue well and asks the user to run
   commands. The echo line, Markdown and 2B-on-Linux fixes were not reported individually.
 
-### Arch Linux desktop, 2026-12-03 (first full tool run, earlier prototype)
+### Earlier prototype run (environment not re-verified in this workspace)
 
-- The owner ran `python3 -m pcaid "my laptop has been slow since yesterday"`.
-- The selector chose a mid-sized model and `pcaid` downloaded it through Ollama.
-- The model called the read-only checks and identified a model process that was using memory as
-  a likely cause of the slowdown.
-- Pressing Ctrl+C at the prompt unloaded the model and removed the downloaded files, as that
-  prototype was designed to do. **Phase 1 changed this policy**: the current build never deletes
-  a cached model and only unloads with `--unload`.
-- Speed numbers, model tier name and exact tool sequence were not recorded.
-- Not yet seen in a real run: `ask_user`, an approved change, the 2B/0.8B tool loop, the Phase 1
-  preflight, and the batch evaluation set.
+- An earlier prototype run was recorded before Phase 1. Its exact machine, model tier and tool
+  sequence cannot be verified from this workspace, so it is **not** counted in the Phase 1
+  matrix.
+- That prototype was designed to unload and remove the downloaded model on exit. **Phase 1
+  changed this policy**: the current build never deletes a cached model and only unloads with
+  `--unload`.
 
-### Phase 1 automated validation, 2026-12-03
+### Phase 1 real Linux smoke runs, 2026-12-04
 
-- Linux, Python 3.14.10: `python3 -m unittest discover -s tests -v` → **249 tests, OK**.
-- Real hardware validation for Windows 11, macOS, NVIDIA, AMD/Intel and Python 3.12/3.13/3.15
+- Host: Ubuntu 24.04.4 LTS, kernel 7.0.0-29-generic, Python 3.12.3, Ollama 0.32.14,
+  4 x NVIDIA GTX 1080 Ti (11 GB each), 47 GB RAM.
+- `python3 -m pcaid.selector --table` chose the 9B tier from the real profile.
+- With the already-cached `qwen3:8b`: a plain chat answered `OK`; a read-only session called
+  `check_disk_space` once and reported 141 GB free; `--unload` removed the model from memory
+  while `ollama list` still showed it on disk.
+- An approved change, the 2B/0.8B tiers, Windows, macOS, AMD/Intel GPUs and Python
+  3.13/3.14/3.15 were **not** run.
+
+### Phase 1 automated validation, 2026-12-04
+
+- Ubuntu 24.04.4, Python 3.12.3: `python3 -m unittest discover -s tests -v` → all tests pass.
+  See `docs/PHASE1_VALIDATION.md` for the exact count.
+- Real hardware validation for Windows 11, macOS, AMD/Intel and Python 3.13/3.14/3.15
   was **not performed** in this environment. The exact commands and the PASS/FAIL/NOT TESTED
   matrix are in `docs/PHASE1_VALIDATION.md`.
-- Ollama 0.40.19 was installed and reachable, but its model store was empty, so real-model
-  download/chat integration was **not tested** in Phase 1.
 
 ## 10. Open questions and known limitations
 
@@ -283,21 +289,30 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
 - Tool output can contain prompt-injection text. All tools are read-only or user-approved,
   which limits the damage, but this needs care before adding more change tools.
 - `python3` 3.12+ must be installed (stable releases). Packaging that removes
-  Python is future work. Only 3.14 was available locally for Phase 1; 3.12,
-  3.13 and 3.15 are **not tested**.
+  Python is future work. Only 3.12.3 was available locally for Phase 1; 3.13,
+  3.14 and 3.15 are **not tested**.
 - `runtime.sweep_orphans` only removes stale *session records*. It never deletes
-  or unloads a model. A live PID always wins; if a PID was reused by an unrelated
-  process, cleanup is delayed until that process exits. The Windows branch uses
-  `OpenProcess`/`GetExitCodeProcess`; `os.kill(pid, 0)` is never used there
-  because Python would call `TerminateProcess` instead of checking liveness.
+  or unloads a model. A live PID wins, but the registry also stores a process
+  start time: a reused PID with a different start time is treated as stale on
+  Linux and Windows. The Windows branch uses `OpenProcess`/`GetExitCodeProcess`;
+  `os.kill(pid, 0)` is never used there because Python would call
+  `TerminateProcess` instead of checking liveness.
 - Models are downloaded and stored by Ollama and are never removed by pcaid. The
   old `active.json` crash marker is cleaned up without deleting anything. If the
   state folder is unavailable, the session still runs but cannot tell other
   pcaid processes it is using a model.
+- `--unload` only sees other pcaid sessions. The Ollama app, editor plugins or a
+  manual `ollama run` can also be using the model; pcaid cannot detect that and
+  may unload it from under them. Leave `--unload` off on a shared machine.
+- With multiple GPUs the selector uses the largest single card, not the sum. It
+  is conservative; Ollama may split a model across cards.
+- The Qwen3.5 tier tags in `models.json` were not in this host's model store.
+  `--model` with an installed tag now gets an Ollama-metadata preflight.
 - No automatic Ollama install/start. The client only talks to `127.0.0.1` and ignores proxies.
-- Profiler verified on real Linux (Ubuntu 24.04, and Arch) and real Windows 11. **macOS is
-  still untested on a real Mac** (canned-output tests only). Phase 1 changes to cgroup,
-  Windows memory and free-VRAM probing are **not tested on those real machines**.
+- Profiler verified on real Ubuntu 24.04.4 in this workspace. Earlier Windows 11/Arch notes
+  cannot be re-verified here. **macOS is still untested on a real Mac** (canned-output tests
+  only). Phase 1 changes to cgroup, Windows memory and free-VRAM probing are **not tested on
+  those real machines**.
 - Windows WMI caps GPU memory at 4 GB, so a discrete AMD card shows "VRAM unknown". Exact VRAM
   comes only from `nvidia-smi`.
 - The profiler's network probe is a direct TCP connection; behind an HTTP-only proxy it reports
@@ -361,6 +376,29 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
 
 ## 12. Log (newest first)
 
+- **2026-12-04 (GPU fault during validation)**: The default `pcaid` run
+  downloaded `qwen3.5:9b` and then failed to load it. The kernel log showed
+  Xid 31/32/8 on GPU 1 (PCI `04:00.0`, Gigabyte 1080 Ti); a direct CUDA probe
+  confirmed GPU 0 works while devices 1-3 return "busy or unavailable". This
+  is a hardware/driver fault, not a pcaid defect. A temporary Ollama server
+  with `CUDA_VISIBLE_DEVICES=0` loaded both 8B and 9B successfully, so the
+  healthy card is a usable workaround. Added a concise GPU-fault hint to the
+  model-load error path (checks `nvidia-smi` / `journalctl -k | grep -i xid`
+  and suggests `CUDA_VISIBLE_DEVICES=0`). Updated the validation matrix and
+  README to record the fault honestly.
+- **2026-12-04**: Phase 1 completion and real Linux smoke validation.
+  Finished the audit fixes: `clear_temp_files` now executes exactly the
+  previewed targets (no post-approval rescan), filters by file ownership, and
+  reports count/size/scope; the selector computes the KV cache from
+  architecture fields and warns on a clamped `--ctx`; unlisted `--model` tags
+  get a preflight from Ollama metadata; check-and-download is serialized per
+  model; the session registry stores process start times to detect PID reuse
+  and uses owner-only files; sanitizer handling for `/root`, version-like
+  dotted numbers and common OS names; Ollama replies are parsed defensively.
+  Real Linux runs (Ubuntu 24.04.4, Python 3.12.3, Ollama 0.32.14, 4 x GTX
+  1080 Ti) covered a plain chat, a real `check_disk_space` call and `--unload`.
+  All automated tests pass. Windows, macOS, AMD/Intel and Python
+  3.13/3.14/3.15 remain NOT TESTED; see `docs/PHASE1_VALIDATION.md`.
 - **2026-12-03**: Phase 1 technical hardening. New memory estimator and
   schema-v3 `models.json`; persistent model cache with no deletion and an
   advisory-locked session registry; `--unload` plus deprecated `--keep` /
@@ -369,9 +407,8 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
   and symlink-safe temp cleanup; no-shell subprocess execution; Python 3.12+
   guard and installers; Ollama version/capability checks; expanded privacy
   sanitizer (Windows/macOS/UNC paths, IPv6, e-mail, secrets); owner-only logs
-  with retention. 249 tests pass on Linux/Python 3.14. No real Windows, macOS,
-  NVIDIA, AMD/Intel or 3.12/3.13/3.15 run was possible here; the matrix and
-  exact commands are in `docs/PHASE1_VALIDATION.md`.
+  with retention. Automated tests passed; real hardware validation was not
+  possible in the original environment.
 - **2026-12-03**: Wrote `explanation.md`, a plain-language guide for users and support staff.
   It covers what each feature does, how to install and run it, every command-line flag, the
   background profiler checks (per OS), the AI-facing tools (including the three change tools),
@@ -392,8 +429,9 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
   the Windows PID check would have terminated a process (now uses the Windows API), a second
   run could delete the model used by a long-running first run (a live PID now always wins),
   and a failed model delete now leaves the cleanup marker for the next run. Also closed leaked
-  HTTP error responses and log handles (ResourceWarnings). Real checks ran on Arch Linux;
-  Windows/macOS and the real-model flow still need a real machine.
+  HTTP error responses and log handles (ResourceWarnings). Real checks were reported on Linux;
+  the recorded Arch Linux environment cannot be re-verified here. Windows/macOS and the
+  real-model flow still need a real machine.
 - **2026-11-13**: Step 4 written in the earlier `PCAID/` tree. New: `toolbox.py`, `checks.py`,
   tests. Changed: Ollama client, session, prompts, selector, chat, fake server. 161 tests.
   All six checks ran on Linux; Windows/macOS canned output only. Not run with a real model.

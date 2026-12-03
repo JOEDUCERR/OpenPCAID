@@ -1,6 +1,6 @@
 # Phase 1 validation
 
-_Last updated: 2026-12-03_
+_Last updated: 2026-12-04_
 
 This file records what was actually run for Phase 1 and what was not. It does not
 claim results from hardware that was unavailable. The status words are used
@@ -18,34 +18,37 @@ strictly:
 
 | Item | Value |
 |---|---|
-| Host OS | Arch Linux, kernel `7.3.6-arch1-2`, x86_64 (`arch-laptop`) |
-| Python | **3.14.10** (`/usr/bin/python3`) |
-| Other Python versions | **None installed locally.** 3.12, 3.13 and 3.15 are NOT TESTED. |
-| Ollama | **0.40.19** installed and running |
-| Ollama model store | **Empty** (`ollama list` showed only the header) |
-| NVIDIA GPU | **Not present** (`nvidia-smi` not found) |
-| Other GPUs | No NVIDIA/AMD/Intel GPU validation was possible |
-| RAM | about 19.3 GiB total, about 14.3 GiB available during the check |
+| Host OS | Ubuntu 24.04.4 LTS, kernel `7.0.0-29-generic`, x86_64 |
+| Python | **3.12.3** (`/usr/bin/python3`) |
+| Other Python versions | 3.13, 3.14 and 3.15 are **NOT TESTED** (not installed here). |
+| Ollama | **0.32.14** installed and running |
+| Ollama model store | 6 models already present; `qwen3:8b` (5.2 GB) used for the real runs |
+| NVIDIA GPU | 4 x NVIDIA GeForce GTX 1080 Ti, 11.0 GB each; driver reported 10.9 GB free per card |
+| Other GPUs | No AMD/Intel GPU validation was possible |
+| RAM | about 47.0 GiB total, about 43.9 GiB available during the check |
 | Windows 11 / macOS | **Not available** in this environment |
 
 The selector's real-machine probe on this host produced:
 
 ```
-Selected model: Qwen3.5 4B [medium] (Ollama tag qwen3.5:4b, download about 3.4 GB)
+Selected model: Qwen3.5 9B [large] (Ollama tag qwen3.5:9b, download about 6.6 GB)
 Preference: auto
 Context for the estimate: 8192 tokens
 Why:
-  - Available RAM: 14.3 GB of 19.3 GB total.
-  - CPU threads: 8.
-  - GPU acceleration: none usable (only NVIDIA GPUs and Apple Silicon are used for now).
-  - Free disk space for the download: 9.6 GB.
+  - Available RAM: 43.9 GB of 47.0 GB total.
+  - CPU threads: 4.
+  - GPU acceleration: NVIDIA GPU with 11.0 GB VRAM (10.9 GB free).
+  - Free disk space for the download: 140.2 GB.
   - Memory estimate: context 8192 tokens, one sequence; figures are estimates, not measurements.
-  - Chose Qwen3.5 4B: the largest model that should run comfortably here.
-  ...
+  - Chose Qwen3.5 9B: the largest model that should run comfortably here.
+  - Qwen3.5 9B: GPU memory: about 8.8 GB (6.5 weights + 0.2 KV cache at
+    8192 tokens + 0.9 runtime + 1.1 reserve); 10.9 GB available.
 ```
 
-This shows the preflight works on one real Linux profile. It is **not** a
-real-model run: no model was downloaded.
+This shows the preflight works on one real Linux profile. It chose the 9B tier,
+which is not downloaded on this host, so the selector itself did not download
+anything. The real-model runs used the already-downloaded `qwen3:8b` tag and
+are recorded in section 2.1.
 
 ## 2. Automated test result
 
@@ -55,46 +58,145 @@ Command, from the repository root:
 python3 -m unittest discover -s tests -v
 ```
 
-Actual result on 2026-12-03:
+Actual result on 2026-12-04:
 
 ```
-Ran 249 tests in 1.902s
+Ran 272 tests in 3.749s
 
 OK
 ```
 
-That is **PASS (automated)** on Linux/Python 3.14.10. The suite uses the fake
+That is **PASS (automated)** on Linux/Python 3.12.3. The suite uses the fake
 Ollama server, canned command output and temporary folders. It does not prove
-real Ollama behavior, real Windows/macOS behavior, real GPU behavior, or real
-model quality.
+real Windows/macOS behavior or real model quality; the real-model smoke runs
+are listed separately below.
+
+### 2.1 Real Linux model runs (2026-12-04)
+
+All three runs used the already-downloaded `qwen3:8b` tag, so no model was
+downloaded or deleted. Ollama was 0.32.14.
+
+1. Plain chat, no tools:
+
+   ```sh
+   printf '/exit\n' | python3 -m pcaid --no-network --no-tools \
+       --model qwen3:8b --ctx 2048 --no-stats --plain \
+       "Reply with exactly OK and nothing else."
+   ```
+
+   Result: **PASS**. The custom-tag preflight estimated 6.7 GB and reported
+   10.9 GB free VRAM; the model loaded in 43 s and answered `OK`. `ollama ps`
+   showed `qwen3:8b` loaded at 100% GPU with context 2048, and `ollama list`
+   still showed it after exit.
+
+2. Real read-only tool call:
+
+   ```sh
+   printf '/exit\n' | python3 -m pcaid --no-network --no-changes \
+       --model qwen3:8b --ctx 4096 --no-stats --plain \
+       "Use the disk space check once, then tell me in one sentence how much free space the root filesystem has."
+   ```
+
+   Result: **PASS**. The model called `check_disk_space` once, the tool ran on
+   the real PC, and the answer reported 141 GB free (the profiler reported
+   140.2 GB at the same time).
+
+3. Real unload:
+
+   ```sh
+   printf '/exit\n' | python3 -m pcaid --no-network --no-tools \
+       --model qwen3:8b --ctx 2048 --no-stats --plain --unload "Say OK."
+   ```
+
+   Result: **PASS**. pcaid printed "Model unloaded from memory (--unload)."
+   `ollama ps` was then empty, while `ollama list` still showed `qwen3:8b`.
+   This confirms the cache-versus-memory policy on real hardware.
+
+These are smoke runs, not a hardware matrix: they do not test Windows, macOS,
+AMD/Intel GPUs, older Ollama versions, an approved change, or the 2B/0.8B
+tiers.
+
+### 2.2 Real Linux GPU fault observed during validation (2026-12-04)
+
+After the smoke runs above, the default `pcaid "my pc is hanging..."` run chose
+the 9B tier and downloaded `qwen3.5:9b` (6.6 GB). Loading it failed inside
+Ollama with:
+
+```
+cudaMalloc failed: CUDA-capable device(s) is/are busy or unavailable
+alloc_tensor_range: failed to allocate CUDA0 buffer of size 5046011904
+error loading model: unable to allocate CUDA0 buffer
+```
+
+`nvidia-smi` still showed all four cards idle, so this was not a memory
+shortage. The kernel log showed the actual cause on the second card, PCI
+`04:00.0` (Gigabyte GTX 1080 Ti, UUID `GPU-94e1e039-...cbf489`):
+
+```
+NVRM: Xid (PCI:0000:04:00): 32, pid=899, name=nvidia-persiste
+NVRM: Xid (PCI:0000:04:00): 32, pid=1060091, name=llama-server
+NVRM: Xid (PCI:0000:04:00): 31 ... MMU Fault: ENGINE GRAPHICS ... FAULT_PDE
+NVRM: Xid (PCI:0000:04:00): 8, pid=1060983, name=llama-server
+NVRM: Xid (PCI:0000:04:00): 8, pid=1061273, name=llama-server
+```
+
+A direct CUDA probe (`cudaSetDevice` + a 64 MB `cudaMalloc` + a one-block
+kernel) reported:
+
+- device 0 (PCI `01:00.0`): every call succeeds;
+- devices 1, 2 and 3: `CUDA-capable device(s) is/are busy or unavailable`.
+
+`qwen3:8b`, which had passed in section 2.1, also failed after the fault. This
+is a **hardware/driver fault on the second card**, not a pcaid or model-selection
+defect. Xid 8 plus a saturated PCIe replay counter (`Replays Since Reset:
+65535`) on `04:00.0` point at a failing card, slot or riser.
+
+Workaround verified without a reboot: a temporary Ollama server started with
+`CUDA_VISIBLE_DEVICES=0` loaded both `qwen3:8b` and `qwen3.5:9b` on the healthy
+card and generated tokens. `qwen3.5:9b` used 5.6 GB of VRAM at 4096 context.
+Recommended recovery: reboot, re-test all four cards with the probe, and if Xid
+8 returns on `04:00.0`, remove that card or move it to another slot.
+
+pcaid now prints a GPU-fault hint (check `nvidia-smi` and
+`journalctl -k | grep -i xid`; try `CUDA_VISIBLE_DEVICES=0`) when a load error
+mentions CUDA/GPU/Xid. It does not try to repair the driver.
 
 ## 3. Task matrix
 
-| Phase 1 task | Linux / Python 3.14 (automated) | Real Windows 11 | Real macOS | NVIDIA | AMD / Intel | Notes |
-|---|---|---|---|---|---|---|
-| 1. Model selection and memory estimation | **PASS (automated)** | NOT TESTED | NOT TESTED | NOT TESTED | NOT TESTED | `tests/test_selector.py`; real profile probe in section 1. Architecture/KV values are estimates. |
-| 2. Model caching and concurrency-safe lifecycle | **PASS (automated)** | NOT TESTED | NOT TESTED | NOT TESTED | NOT TESTED | `tests/test_runtime.py` covers persistent cache, no delete, `--unload`, shared-use skip, stale records. POSIX lock is exercised; Windows `msvcrt` lock is NOT TESTED. |
-| 3. Permission separation from OS privileges | **PASS (automated)** | NOT TESTED | NOT TESTED | NOT TESTED | NOT TESTED | `tests/test_permissions.py`, `tests/test_toolbox.py`, `tests/test_actions.py`. No sudo/UAC/runas path exists. Real admin/standard-user behavior is NOT TESTED. |
-| 4. Python and Ollama compatibility | **PASS (automated, 3.14)**; 3.12/3.13/3.15 **NOT TESTED** | NOT TESTED | NOT TESTED | NOT TESTED | NOT TESTED | Version guard, installers, `parse_version`, capability gating and fake-server contract are tested. Ollama 0.40.19 was reachable; older versions are NOT TESTED. |
-| 5. Logging and privacy | **PASS (automated)** | NOT TESTED | NOT TESTED | NOT TESTED | NOT TESTED | Sanitizer, structured redaction, `0600`/`0700` best-effort permissions and retention are tested on Linux. Windows ACL behavior is NOT TESTED. |
-| 6. Real-hardware validation | **BLOCKED** | BLOCKED | BLOCKED | BLOCKED | BLOCKED | No Windows/macOS machine, no NVIDIA GPU, no AMD/Intel test path, empty Ollama model store. |
+| Phase 1 task | Linux / Python 3.12.3 (automated) | Real Linux model run | Real Windows 11 | Real macOS | NVIDIA | AMD / Intel | Notes |
+|---|---|---|---|---|---|---|---|
+| 1. Model selection and memory estimation | **PASS (automated)** | **PASS (real profile)** | NOT TESTED | NOT TESTED | **PASS (real profile)** | NOT TESTED | `tests/test_selector.py`; real profile probe in section 1. KV cache is now computed from architecture fields. Architecture values are still estimates. |
+| 2. Model caching and concurrency-safe lifecycle | **PASS (automated)** | **PASS (real model)** | NOT TESTED | NOT TESTED | **PASS (real model)** | NOT TESTED | `tests/test_runtime.py` covers persistent cache, no delete, `--unload`, shared-use skip, stale/PID-reuse records, per-model lock. Real run: `qwen3:8b` stayed cached after exit and `--unload` freed it. Windows `msvcrt` lock is NOT TESTED. |
+| 3. Permission separation from OS privileges | **PASS (automated)** | NOT TESTED | NOT TESTED | NOT TESTED | NOT TESTED | NOT TESTED | `tests/test_permissions.py`, `tests/test_toolbox.py`, `tests/test_actions.py`, including approval-bound temp targets. No sudo/UAC/runas path exists. Real admin/standard-user behavior is NOT TESTED. |
+| 4. Python and Ollama compatibility | **PASS (automated, 3.12.3)**; 3.13/3.14/3.15 **NOT TESTED** | **PASS (Ollama 0.32.14)** | NOT TESTED | NOT TESTED | NOT TESTED | NOT TESTED | Version guard, installers, `parse_version`, capability gating, malformed replies and fake-server contract are tested. Ollama 0.32.14 was reachable; older versions are NOT TESTED. |
+| 5. Logging and privacy | **PASS (automated)** | **PASS (real files)** | NOT TESTED | NOT TESTED | NOT TESTED | NOT TESTED | Sanitizer, structured redaction, `0600`/`0700` permissions and retention are tested on Linux and checked on real log files. Windows ACL behavior is NOT TESTED. |
+| 6. Real-hardware validation | **PASS (Linux)** | **PASS then FAIL (hardware)** | BLOCKED | BLOCKED | **PARTIAL: earlier PASS, later FAIL on GPU 1** | BLOCKED | Real Linux chat, tool call and `--unload` passed before the fault. A later default 9B run failed when GPU 1 (PCI `04:00.0`) threw Xid 31/32/8; GPU 0 still works and the `CUDA_VISIBLE_DEVICES=0` workaround passed (section 2.2). Windows/macOS/AMD/Intel remain blocked. |
 
 ## 4. What the automated tests prove
 
-- The selector computes weights + KV cache + runtime overhead + reserve, honours
-  `--ctx`, reports `recommended` / `can_run` / `not_recommended`, and never lets
-  a preference exceed the hard limits.
+- The selector computes weights + KV cache + runtime overhead + reserve. The KV
+  cache is derived from `full_attention_layers`, `kv_heads`, `head_dim` and
+  `kv_cache_bytes_per_element` when present, with the precomputed value and a
+  conservative default as fallbacks. It honours `--ctx`, reports
+  `recommended` / `can_run` / `not_recommended`, warns when the requested
+  context exceeds the model maximum, and never lets a preference exceed the
+  hard limits.
 - A missing model is downloaded once and kept. `finish()` never calls Ollama's
   delete API. `--unload` is skipped while another live session uses the tag.
+  Check-and-download is serialized per model with an OS advisory lock, so two
+  sessions starting together pull only once.
 - The session registry is updated under an OS advisory lock, is written
-  atomically, ignores a corrupt file, and removes stale records without touching
-  a model.
+  atomically, ignores a corrupt file, stores a process start time to detect PID
+  reuse, and removes stale records without touching a model. Registry and lock
+  files are owner-only (`0600`) in a `0700` folder.
 - Permission classes are attached to tools, all four tiers are treated
   identically, read-only is the default, `--no-changes` wins, and `privileged`
   is refused without asking the user.
-- `clear_temp_files` skips symlinks and non-regular files, re-checks
-  device/inode, walks parent components with `O_NOFOLLOW` on POSIX, and never
-  removes a temp root.
+- `clear_temp_files` binds the exact file list shown in the preview to the
+  approved action, so a file created after the preview is not deleted. It only
+  offers files owned by the current user (important because `/tmp` is shared),
+  skips symlinks and non-regular files, re-checks device/inode, walks parent
+  components with `O_NOFOLLOW` on POSIX, and never removes a temp root.
 - Subprocesses are never run through a shell; `shell=True` is refused.
 - Ollama version parsing, capability gating and the `tool_name` message shape are
   covered by the fake server.
@@ -148,6 +250,12 @@ python3 -m pcaid.selector --table
 python3 -m pcaid.profiler
 python3 -m pcaid.profiler --json
 ```
+
+Note: the tier tags in `models.json` are the Qwen3.5 family. They were not in
+this host's model store, so the smoke runs used the installed `qwen3:8b` tag
+through `--model` (which now gets a preflight from Ollama metadata). If a tier
+tag is not published for your Ollama version, use an installed tag with
+`--model`.
 
 Then download a real model once:
 
@@ -352,13 +460,24 @@ Copy this table into the final validation note and fill it with actual runs:
 
 ## 7. Known validation gaps after Phase 1
 
-- Real model download, load, tool call and unload: **not run** in Phase 1
-  because the local Ollama model store was empty.
+- Real model download **was run** (`qwen3.5:9b`, 6.6 GB). Real load, plain
+  chat, one read-only tool call and `--unload` **were run** on Linux
+  (section 2.1).
+- The default all-GPU path **fails** on this host because GPU 1 (PCI
+  `04:00.0`) has Xid 31/32/8 faults. The fault is hardware/driver, not pcaid.
+  GPU 0 works and the `CUDA_VISIBLE_DEVICES=0` workaround passed (section 2.2).
+  A clean NVIDIA PASS needs a healthy machine or a reboot that clears the
+  fault.
+- An approved change (`flush_dns_cache`, `clear_temp_files`,
+  `restart_print_spooler`) against a real model: **not run**. The temp-cleanup
+  logic is covered in disposable folders by automated tests.
 - Windows 11: **not run**.
 - macOS Intel and Apple Silicon: **not run**.
-- NVIDIA, AMD and Intel GPU behavior: **not run**.
-- Python 3.12, 3.13 and 3.15: **not run** (only 3.14.10 installed).
-- Ollama versions older than 0.40.19: **not run**.
+- AMD and Intel GPU behavior: **not run**. NVIDIA was exercised only as a
+  smoke run (`ollama ps` showed 100% GPU); the selector's VRAM estimate was not
+  compared with measured allocation.
+- Python 3.13, 3.14 and 3.15: **not run** (only 3.12.3 installed).
+- Ollama versions older than 0.32.14: **not run**.
 - Windows ACLs for log files: **not run**; `chmod(0o600)` is best-effort there.
 - Real admin/standard-user permission behavior on Windows/macOS: **not run**.
 - The 28-case evaluation set against a real model: **not run**.

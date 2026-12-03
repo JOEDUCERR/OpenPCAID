@@ -30,7 +30,8 @@ MAX_FIELD_CHARS = 500
 # These keys are never written in full. The point is that a future caller
 # cannot accidentally put a prompt or a raw tool result into the log.
 _CONTENT_KEYS = {"prompt", "messages", "content", "output", "raw", "raw_output",
-                 "tool_output", "model_output", "system_prompt"}
+                 "tool_output", "tool_result", "model_output", "answer", "text",
+                 "question", "question_text", "system_prompt"}
 
 
 def _private_file(path: Path) -> None:
@@ -52,7 +53,8 @@ def _apply_retention(folder: Path, days: int, max_sessions: int) -> None:
     """Delete old pcaid session logs only. Never touches other files."""
     cutoff = time.time() - max(1, days) * 86400
     try:
-        logs = [path for path in folder.glob("session-*.log") if path.is_file()]
+        logs = [path for path in folder.glob("session-*.log")
+                if path.is_file() and not path.is_symlink()]
     except OSError:
         return
     entries = []

@@ -84,11 +84,37 @@ class TempTests(unittest.TestCase):
     def test_preview_reports_count_size_and_scope(self):
         with mock.patch("pcaid.actions.temp_roots", return_value=[self.root]):
             preview = actions._clear_temp_preview({"days": 7, "max_mb": 100})
-        self.assertIn("1 file", preview.detail)
+        self.assertIn("1 regular file", preview.detail)
         self.assertIn("Oldest selected file", preview.detail)
         self.assertIn(str(self.root), preview.scope)
         self.assertIn("cannot be restored", preview.undo)
         self.assertIn("symlinks", preview.warning)
+        self.assertIsNotNone(preview.plan)
+
+    def test_approved_preview_executes_exactly_the_files_the_user_saw(self):
+        # A file that appears after the preview must not be deleted, even
+        # though it matches the same age/size rules. This is the TOCTOU rule.
+        with mock.patch("pcaid.actions.temp_roots", return_value=[self.root]):
+            preview = actions._clear_temp_preview({"days": 7, "max_mb": 100})
+            late = self.root / "late.tmp"
+            late.write_text("appeared after approval", encoding="utf-8")
+            old_time = time.time() - 10 * 86400
+            os.utime(late, (old_time, old_time))
+            context = ToolContext(family="Linux", allow_changes=True,
+                                  approved_plan=preview.plan)
+            text = actions._clear_temp({"days": 7, "max_mb": 100}, context)
+        self.assertFalse(self.old.exists())
+        self.assertTrue(late.exists(), "a file added after the preview was deleted")
+        self.assertIn("Deleted 1", text)
+
+    def test_other_users_files_are_not_offered_or_deleted(self):
+        with mock.patch("pcaid.actions.temp_roots", return_value=[self.root]), \
+                mock.patch("pcaid.actions._owned_by_current_user", return_value=False):
+            preview = actions._clear_temp_preview({"days": 7, "max_mb": 100})
+            text = actions._clear_temp({"days": 7, "max_mb": 100}, self.context)
+        self.assertIn("0 regular file", preview.detail)
+        self.assertTrue(self.old.exists())
+        self.assertIn("No temporary files", text)
 
     def test_symlinks_are_not_followed_or_deleted(self):
         outside = tempfile.TemporaryDirectory()
