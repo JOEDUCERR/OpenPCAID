@@ -1,0 +1,995 @@
+# pcaid, explained
+
+This document explains what `pcaid` is, what it does, every check it runs, how it
+chooses a model, how it protects the user's privacy, and what it does when
+something goes wrong. It is written for a person, not for a programmer. You do
+not need to know Python or AI to read it.
+
+For installation and the short version, see `README.md`. For the design history
+and test notes, see `PROJECT.md`.
+
+---
+
+## 1. What pcaid is
+
+`pcaid` is a local PC troubleshooting assistant that runs in a terminal.
+
+You type one command and describe a problem in ordinary words:
+
+```sh
+python3 -m pcaid "my laptop has been slow since yesterday"
+```
+
+The program then:
+
+1. looks at the PC's hardware and software,
+2. chooses a small AI model that fits that hardware,
+3. downloads the model if it is missing,
+4. loads it into memory,
+5. lets the model run a fixed set of **read-only checks** on the PC,
+6. asks the model to explain what it found and suggest a fix,
+7. asks **you** to approve any change before it is made,
+8. unloads the model and deletes the downloaded files when you exit.
+
+Everything the model sees stays on the PC. The model runs on the PC through
+[Ollama](https://ollama.com), a local program that runs AI models. `pcaid` is
+the assistant around it: it gathers evidence, gives the model safe tools,
+enforces permissions, manages the model's memory, and cleans up afterwards.
+
+The model never gets a shell. It cannot type a command and run it. It can only
+call named tools whose arguments are checked first. Read-only tools run
+automatically. Anything that changes the PC needs an explicit `y` from the user.
+
+> **Real-world check:** on 2026-12-03 the owner ran the program on a Linux
+> desktop. It pulled a mid-sized model, used the read-only checks to find that a
+> model process was using memory, and reported that as a likely cause of the
+> slowdown. Pressing Ctrl+C at the prompt unloaded the model and removed it from
+> disk, as designed. Windows and macOS have not yet been run on real hardware.
+
+---
+
+## 2. The short version
+
+```
+you describe a problem
+        |
+        v
+profile the PC  ->  choose a model  ->  download it if missing  ->  load it
+        |                                                              |
+        |                                           system prompt + PC facts
+        v                                                              |
+   chat with the model  <---------------------------------------------+
+        |
+        +--> model asks for a check
+        |        |
+        |        v
+        |    validate arguments -> run read-only check -> sanitize + shorten
+        |        |
+        |        +--> result goes back to the model
+        |
+        +--> model asks the user a question (2-4 options)
+        |
+        +--> model proposes a change
+                 |
+                 v
+            show exactly what will happen, and how to undo it
+                 |
+                 +--> user says no  -> model is told "not approved"
+                 +--> user says yes -> change runs -> result goes back
+        |
+        v
+   answer streamed to the terminal
+        |
+        v
+   exit -> unload model -> delete it if this run downloaded it -> clear marker
+```
+
+---
+
+## 3. A run, step by step
+
+### Step 1: Startup and the PC profile
+
+The program prints a short banner, then profiles the PC. This takes a moment.
+The profile is **not** sent to an internet service; it becomes context for the
+local model. It contains:
+
+- operating system, version, architecture, kernel or build,
+- CPU model, physical cores and logical threads,
+- total and currently available RAM,
+- GPU name, vendor and (when known) VRAM,
+- free space on the system drive and in the temp folder,
+- whether the program is running as administrator/root,
+- which package managers exist (winget, apt, brew, pacman, and so on),
+- optionally, whether the model download hosts can be reached.
+
+Personal data is deliberately left out: no host name, user name, serial number,
+IP address, MAC address or home-folder path. See section 10.
+
+### Step 2: Model choice
+
+The selector compares the profile with the four model tiers in
+`pcaid/models.json` and picks one. It prints the choice and a short reason. With
+`--explain` it prints every reason and warning.
+
+Section 8 explains the rules in detail.
+
+### Step 3: Make sure the model is on disk
+
+If Ollama already has the chosen model, nothing is downloaded. If not, `pcaid`
+asks Ollama to download it and shows progress. The model is stored by Ollama,
+not by `pcaid`.
+
+Before doing anything, `pcaid` writes a small marker file recording:
+
+- the model tag,
+- whether **this run** downloaded it,
+- the process ID,
+- the start time.
+
+That marker is how a later run knows whether it is allowed to delete the model
+after a crash.
+
+### Step 4: Load the model into memory
+
+The model is loaded before the first question, and the program says so, because
+on a slow disk this can take a minute or more. Silence would look like a hang.
+
+### Step 5: The first question
+
+The problem you typed is sent as the first user message. The model also receives:
+
+- a system prompt with its job, the safety rules and the PC profile,
+- the list of tools it may call,
+- the conversation so far (initially just your problem).
+
+The model may answer directly, or ask to run checks first.
+
+### Step 6: The tool loop
+
+If the model asks for a check, `pcaid`:
+
+1. checks that the tool exists,
+2. validates every argument against that tool's schema,
+3. checks the permission tier,
+4. runs the tool if allowed,
+5. cleans and shortens the result,
+6. sends the result back to the model.
+
+The model can then ask for another check, ask you a question, propose a change,
+or give its answer. There is a limit of **6 tool calls per question** (change it
+with `--max-tools N`). When the limit is reached, the tool list is withheld so
+the model has to answer with what it has. If it asks for another tool anyway,
+the question is stopped with a message rather than inventing a result.
+
+### Step 7: Your questions
+
+The model can ask you a question with 2 to 4 short options, for example:
+
+```
+Does the problem also happen on Wi-Fi?
+  1) Yes
+  2) No
+  3) Not sure
+  0) None of these - type my own answer
+```
+
+You can press a number or type your own answer. Your answer goes back to the
+model as a tool result.
+
+### Step 8: Changes need approval
+
+For a change, the program prints a preview like this (the command shown depends
+on the operating system; this example is Windows):
+
+```
+The assistant wants to change this PC: Clear the DNS cache (ipconfig /flushdns).
+This removes saved name-to-address answers. Open pages and connections are not affected.
+Undo: The cache refills automatically as names are looked up; there is no permanent change.
+Tool: flush_dns_cache
+
+Allow this change? [y/N]
+```
+
+Only `y` or `yes` allows it. Anything else, including just pressing Enter or
+closing the input, means no. If you say no, the model is told
+"the user did not approve this change" and must not retry it.
+
+### Step 9: The answer
+
+The answer is streamed to the terminal as the model writes it. Thinking, when
+enabled, is shown dimmed and labelled so it is not confused with the answer.
+Afterwards a status line shows token count, speed, tool calls and estimated
+context use, unless `--no-stats` is used.
+
+### Step 10: Exit and cleanup
+
+When you type `/exit`, press Ctrl+C **at the prompt**, or close the input:
+
+1. the model is unloaded from memory,
+2. if this run downloaded it and `--keep` was not used, it is deleted from disk,
+3. the marker file is removed,
+4. the log is closed.
+
+A model that was already on the PC before the run is **never** deleted.
+
+Ctrl+C **while the model is answering** is different: it stops that answer,
+drops the whole question, and returns you to the prompt. It does not exit or
+delete the model. This is deliberate, so one bad answer does not end the
+session.
+
+---
+
+## 4. Features
+
+### 4.1 One command, plain terminal
+
+The entry point is `pcaid` after installation, or `python3 -m pcaid` from the
+project folder. There is no browser, no account and no server to configure.
+
+The interface is deliberately plain `input()`/`print()` so it works in any
+terminal, including remote sessions. Colours are used only when the output is a
+real terminal and the `NO_COLOR` environment variable is unset. `--plain`
+disables them.
+
+### 4.2 Fully local and private
+
+The model runs through Ollama on the same PC. `pcaid` refuses to talk to an
+Ollama address that is not `127.0.0.1`, `localhost` or `::1`. System proxy
+settings are ignored, so a proxy cannot redirect the conversation. Apart from
+the one-time model download, the only outbound connections are three small
+network tests inside the `check_network` tool and two reachability tests during
+profiling; none of them sends data.
+
+### 4.3 Hardware-aware model choice
+
+Four tiers of the same Qwen3.5 model family are configured: 0.8B, 2B, 4B and
+9B. The selector uses RAM, GPU memory, CPU threads and free disk to decide what
+is possible and what will be comfortable. You can override it with `--light`,
+`--heavy` or `--model TAG`. See section 8.
+
+### 4.4 Ephemeral by default
+
+The model is downloaded if needed, used for the session, then removed. This
+keeps disk use temporary and makes the tool suitable for a client's PC. Two
+flags change this:
+
+- `--keep` leaves the model files on disk,
+- `--keep-loaded` leaves the model in memory after exit.
+
+### 4.5 Real tools, not a shell
+
+The model can only call a fixed list of named tools. It cannot construct a
+command line. This is the main safety boundary. Tool arguments are validated
+against a small JSON-schema subset: required fields, types, ranges, allowed
+choices, list sizes and text lengths. Unknown arguments are rejected.
+
+### 4.6 Read-only checks run automatically
+
+The model can look at disk, memory, startup programs, error logs, network and
+uptime without asking. These tools cannot change the PC. Their output is
+cleaned of personal data and capped at 1,500 characters. If a check fails, the
+model receives an `Error: ...` message and can try something else. It never
+crashes the chat.
+
+### 4.7 Changes are permission-gated
+
+Only three changes exist: flush the DNS cache, delete old temp files, restart
+the print service. Each has a preview with the action, extra detail, a warning
+where relevant, and how to undo it. Destructive ideas such as formatting a
+disk, deleting system files, editing the registry or partitioning are not
+implemented at all and are marked `blocked` in the permission layer.
+
+`--no-changes` removes the change tools entirely, so the session is read-only
+even if the model asks.
+
+### 4.8 The model can ask you questions
+
+`ask_user` presents 2 to 4 options and also accepts a typed answer. This is how
+the model gets facts only you know (for example, "does it happen on Wi-Fi too?")
+without guessing. The answer is returned as a tool result.
+
+### 4.9 Conversation memory that does not break
+
+The model has a fixed context window, 8,192 tokens by default. `pcaid` manages
+it so a long conversation does not crash or silently lose the original problem:
+
+- The system prompt (rules + PC facts) is never dropped.
+- The conversation gets 75% of the window; the rest is room for the answer.
+- Oldest **whole turns** are dropped first. A turn includes the user message,
+  any tool calls and results, and the answer.
+- If the first turn (your original problem) is dropped, the problem is added to
+  the system prompt so it is never lost.
+- A single message too large to fit is refused before it is sent.
+- If one question plus its tool results cannot fit even alone, the question is
+  dropped with a message: ask a narrower question or `/reset`.
+
+Token counts are estimates (characters divided by three, deliberately
+pessimistic). They are shown in the status line and in `/info`.
+
+### 4.10 Logging
+
+Each session writes two files in `~/.pcaid/logs` unless `--no-log` or
+`--log-dir` says otherwise:
+
+- `session-<date>-<time>.log` — a readable line per event,
+- `session-<date>-<time>.jsonl` — the same events as JSON.
+
+The log records the PC profile summary, the model choice, questions (only their
+length, not their text), tool names, sanitized arguments, result sizes, timings,
+permission decisions and lifecycle events. It does **not** store full tool
+results, because those can contain private data. If the log folder cannot be
+written, logging turns itself off quietly instead of stopping the chat.
+
+### 4.11 Crash-safe cleanup
+
+If the program is killed or crashes, the marker file stays behind. The next run
+sees it and removes the model **only if that earlier run downloaded it**. A
+model that existed before is never removed.
+
+If the PID in the marker is still alive, the marker is left alone, however old
+it is: deleting a model out from under a running session would be worse than
+cleaning up on the next run. On Windows the liveness check uses the Windows API,
+not `os.kill`, because Python's `os.kill(pid, 0)` would terminate the process on
+Windows.
+
+If deleting the model fails (for example, Ollama is busy), the marker is kept so
+the next run can retry.
+
+### 4.12 Thinking and speed information
+
+Some models can "think" before answering. The client asks Ollama whether the
+model supports switching thinking off. Thinking is off by default; `--think on`
+enables it when supported, and otherwise the program says the flag is ignored.
+Thinking text is displayed dimmed and separate from the answer.
+
+After each answer, the status line reports tokens, tokens per second, number of
+checks, and estimated context use. These numbers are how the model tiers and
+thresholds should be tuned.
+
+### 4.13 Commands inside the chat
+
+| Command | What it does |
+|---|---|
+| `/help` | show the command list |
+| `/info` | model, requested and actual context size, conversation size, thinking, tools, changes, log path |
+| `/tools` | list the tools the model may use |
+| `/system` | show the exact instructions and PC facts given to the model |
+| `/log` | show the log file path |
+| `/reset` | forget the conversation, keep the PC facts and the original problem |
+| `/exit` or `/quit` | quit and clean up |
+
+Unknown commands are reported locally and are not sent to the model.
+
+---
+
+## 5. How to run it
+
+### Requirements
+
+- Python **3.9 or newer**.
+- Ollama installed and running on the same PC.
+- Disk space for the chosen model (about 1.0 GB to 6.6 GB).
+- No Python packages: only the standard library is used.
+
+Supported systems: Windows 10/11, macOS, Linux (tested on Ubuntu and Arch Linux).
+The program also runs on other Linux distributions, but those are not part of the
+test plan.
+
+### Install
+
+Linux or macOS:
+
+```sh
+sh install/install.sh
+```
+
+Windows PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install\install.ps1
+```
+
+Or install as a normal Python package:
+
+```sh
+python -m pip install .
+pcaid --help
+```
+
+Or run it directly from the project folder without installing:
+
+```sh
+python3 -m pcaid "describe the problem"
+```
+
+### Common examples
+
+```sh
+pcaid                                      # asks for the problem first
+pcaid "my laptop is slow"                  # describe it on the command line
+pcaid --light "no sound"                   # smallest model
+pcaid --heavy "PC freezes"                 # largest model that fits, may be slow
+pcaid --model qwen3.5:2b "printer offline" # skip the selector
+pcaid --no-tools "how do I free space?"    # advice only, no PC access
+pcaid --no-changes "disk is full"          # read-only checks, no change tools
+pcaid --show-tool-output "why so slow?"    # print the raw result of every check
+pcaid --keep "check my network"            # keep the model on disk afterwards
+pcaid --explain "wifi drops"               # show all selection reasoning
+```
+
+### All command-line flags
+
+| Flag | What it does |
+|---|---|
+| `--light` | use the smallest model that can run |
+| `--heavy` | use the largest model that can run, even if slow |
+| `--model TAG` | use this Ollama tag and skip the selector |
+| `--ctx N` | context window in tokens (default 8192) |
+| `--think off\|on` | allow thinking if the model supports it (default off) |
+| `--no-tools` | plain chat; the model cannot look at the PC or change it |
+| `--no-changes` | allow read-only checks but no change tools |
+| `--show-tool-output` | print the raw result of every check |
+| `--no-stats` | hide the speed/context line |
+| `--keep-loaded` | leave the model in memory on exit |
+| `--keep` | leave the model files on disk on exit |
+| `--no-download` | do not download; explain what is missing |
+| `--max-tools N` | maximum tool calls per question (default 6) |
+| `--ollama-url URL` | local Ollama address (default `http://127.0.0.1:11434`) |
+| `--log-dir DIR` | where to write session logs |
+| `--state-dir DIR` | where to keep the crash-cleanup marker |
+| `--no-log` | do not write a session log |
+| `--plain` | no colours |
+| `--explain` | show all model-selection reasons |
+| `--no-network` | skip the internet reachability probe during profiling |
+
+---
+
+## 6. Background checks that run when you start the program
+
+These are part of the **profiler**. They run before any model is chosen. They
+only read information; none of them changes the PC.
+
+| Check | Why it matters | Linux | macOS | Windows |
+|---|---|---|---|---|
+| Operating system | The model must give steps for the right OS and shell | `/etc/os-release`, kernel | `sw_vers` | `Get-CimInstance Win32_OperatingSystem` |
+| CPU | Speed and how many threads the model may use | `/proc/cpuinfo` | `sysctl` | `Get-CimInstance Win32_Processor` |
+| RAM | Whether a model fits; uses **available**, not total | `/proc/meminfo` | `sysctl`, `vm_stat` | `Get-CimInstance Win32_OperatingSystem` |
+| GPU | Whether a model can run on the GPU | `lspci`, plus `nvidia-smi` | `system_profiler`, plus `nvidia-smi` | `Win32_VideoController`, plus `nvidia-smi` |
+| Disk | Room to download and work | `shutil.disk_usage` | same | same |
+| Software | Admin/root status, package managers, Ollama presence | `os.geteuid`, `shutil.which` | same | `IsUserAnAdmin`, `shutil.which` |
+| Network (optional) | Whether model download hosts are reachable | TCP to `huggingface.co:443` and `registry.ollama.ai:443` | same | same |
+
+Details and quirks:
+
+- **CPU:** On Linux, "cpu cores" is per socket, so it is multiplied by the
+  number of physical sockets. On ARM systems those fields may be missing, so
+  physical cores are reported as unknown while logical threads still come from
+  the OS.
+- **RAM:** The selector uses *currently available* RAM. A busy PC therefore gets
+  a smaller model, which is intentional: the model has to share the PC with
+  whatever is already running.
+- **GPU:** Only NVIDIA GPUs with a known VRAM size count as discrete
+  acceleration. Apple Silicon is treated as unified memory (GPU shares system
+  RAM). AMD and Intel GPUs are detected but ignored for model selection in this
+  prototype. `nvidia-smi` is preferred over OS guesses because it reports the
+  real VRAM.
+- **Windows VRAM:** Windows WMI stores `AdapterRAM` in 32 bits and caps at 4 GB,
+  so a larger card shows "VRAM unknown" instead of a wrong number. NVIDIA's
+  `nvidia-smi` avoids that cap.
+- **Disk:** Only sizes are reported, never paths, because a Windows temp path
+  contains the user name.
+- **Network:** This is a direct TCP connection test. On a network that only
+  allows internet through an HTTP proxy, it reports "no" even if downloads
+  would work. The selector therefore only warns; it does not refuse to run.
+- **Failures:** Any probe can fail (missing command, odd OS, permissions). The
+  failure is recorded under "Could not determine: ..." and the rest of the
+  profile is still used. The profiler never raises.
+
+You can run the profiler on its own:
+
+```sh
+python3 -m pcaid.profiler            # readable summary
+python3 -m pcaid.profiler --json     # full profile as JSON
+python3 -m pcaid.profiler --no-network
+```
+
+---
+
+## 7. Checks the AI can run
+
+These are tools offered to the model after it is loaded. All of them are
+**read-only** except the three change tools in section 7.8. Every result is
+sanitized and capped at 1,500 characters before the model sees it.
+
+### 7.1 `check_disk_space`
+
+Reports free, used and total space per disk, plus the percentage used or free.
+
+- **Linux / macOS:** `df -hP`, up to 20 filesystems.
+- **Windows:** the Windows API (`GetLogicalDrives`,
+  `GetDiskFreeSpaceExW`) for each drive letter, showing free/total/free%.
+- **Useful for:** "disk full", failed updates, low space warnings.
+- **Failure:** says "Could not read disk space: ..." instead of crashing.
+
+### 7.2 `check_memory_and_programs`
+
+Reports RAM, CPU load where available, and the top programs by memory.
+
+- **Linux:** `/proc/meminfo` (total and available), `/proc/loadavg`,
+  `ps -eo rss,comm --no-headers`; the top 8 program names by summed memory.
+- **macOS:** `sysctl -n hw.memsize`, an available-memory estimate from `vm_stat`
+  (free + inactive + speculative pages), `sysctl -n vm.loadavg`, and
+  `ps -axo rss,comm`.
+- **Windows:** `GlobalMemoryStatusEx` for RAM and `tasklist /fo csv /nh` for
+  programs. Windows has no load-average figure, so CPU load is reported as not
+  available.
+- **Useful for:** slowness, freezing, a fan running constantly, a program using
+  too much memory.
+- **Grouping:** the same program is summed across processes, so several browser
+  tabs or helper processes appear as one entry.
+
+### 7.3 `check_startup_programs`
+
+Lists programs that start automatically at login.
+
+- **Linux:** `.desktop` entries in `/etc/xdg/autostart` and
+  `~/.config/autostart`, using their `Name=` field.
+- **macOS:** `.plist` names in `/Library/LaunchAgents`,
+  `/Library/LaunchDaemons` and `~/Library/LaunchAgents`. This lists launch
+  items, not the newer "Login Items" list.
+- **Windows:** the `Run`, `RunOnce` and 32-bit `Run` registry keys under the
+  current user and local machine, plus the user and system Startup folders.
+- **Limits:** at most 30 names are shown.
+- **Useful for:** slow startup, unexpected programs, "lots of things start by
+  themselves".
+
+### 7.4 `check_recent_errors(hours)`
+
+Reads the most recent error-level system log lines. The `hours` argument is
+validated to 1–72; the model cannot ask for an unbounded search. Up to 25 lines
+are returned.
+
+- **Linux:** `journalctl -p err --since -Nh -n 40 --no-pager`. A normal user may
+  not be allowed to read the system journal; if so, the result explains that
+  errors may be hidden.
+- **macOS:** `log show --last Nh --predicate 'messageType == error' --style
+  compact`. Because `log show` is slow, macOS is capped at 6 hours even if the
+  model asks for more.
+- **Windows:** PowerShell `Get-WinEvent` over the System and Application logs,
+  levels 1 and 2 (critical and error), limited to 25 events.
+- **Useful for:** crashes, blue screens, repeated errors, unexpected restarts,
+  problems that started after an update.
+
+### 7.5 `check_network`
+
+Tests the internet connection without sending data:
+
+1. open a TCP connection to `1.1.1.1:443` (works without DNS),
+2. look up `example.com` (DNS),
+3. open a TCP connection to `example.com:443` (DNS + routing),
+4. report whether an HTTP proxy is configured in the environment,
+5. give a plain-language verdict.
+
+Possible verdicts include:
+
+- everything works,
+- direct connections work but DNS does not,
+- DNS works but connections fail (firewall, proxy or a network login),
+- nothing works (cable/Wi-Fi/router problem).
+
+Each connection has a 3-second timeout by default. The tool is useful for "no
+internet", "pages will not load" and "DNS problems".
+
+### 7.6 `check_uptime_and_reboot`
+
+Reports how long since the last restart and whether the OS is waiting for a
+restart.
+
+- **Linux:** `/proc/uptime`; restart-pending if `/var/run/reboot-required` or
+  `/run/reboot-required` exists.
+- **macOS:** `sysctl -n kern.boottime`; restart-pending is reported as unknown
+  because macOS has no simple marker.
+- **Windows:** `GetTickCount64`; restart-pending is checked in the registry
+  (Component Based Servicing, Windows Update, and pending file renames).
+- **Useful for:** odd behavior after updates, repeated problems, "it has been
+  running for weeks".
+
+### 7.7 `ask_user(question, options)`
+
+Not a PC check, but part of the same tool system. The model supplies one short
+question (3–300 characters) and 2–4 options (1–120 characters each). The user
+picks a number or types a different answer. The answer is returned to the model.
+If no interactive user is available, the tool raises an error that the model
+sees as a failed tool result.
+
+### 7.8 Change tools
+
+These are the only actions that modify the PC. Each one is offered only when:
+
+- tools are on,
+- the chosen model tier is allowed to propose changes
+  (`can_write_commands` in `models.json`),
+- `--no-changes` was not used.
+
+Every change shows a preview and needs a `y`.
+
+| Tool | What it does | Linux | macOS | Windows | Undo |
+|---|---|---|---|---|---|
+| `flush_dns_cache` | clears saved name-to-address answers | `resolvectl flush-caches`, `systemd-resolve --flush-caches`, or `nscd -i hosts` (first available) | `dscacheutil -flushcache` and `killall -HUP mDNSResponder` | `ipconfig /flushdns` | cache refills automatically |
+| `clear_temp_files(days, max_mb)` | deletes old files from the user's temp folder | user temp folder | user temp folder | `%TEMP%`, `%TMP%`, `%LOCALAPPDATA%\Temp` | cannot be restored |
+| `restart_print_spooler` | restarts the print service | `systemctl restart cups`, then `service cups restart` | `launchctl kickstart -k system/org.cups.cupsd` | `Restart-Service -Name Spooler -Force` | service restarts with defaults |
+
+Safety details:
+
+- `clear_temp_files` only considers **regular files**, not symbolic links, that
+  are older than the requested number of days (1–30) and fit within the size
+  limit (10–5,000 MB). It skips files that are in use, never deletes the temp
+  root itself, and removes empty subfolders only after deleting files. The
+  preview tells the user how many files and how much space it found.
+- `restart_print_spooler` warns that documents currently printing may be
+  cancelled and need to be sent again.
+- `flush_dns_cache` explains that open pages are not affected and the cache
+  refills automatically.
+
+---
+
+## 8. How pcaid decides which model fits which hardware
+
+The selector is pure logic: it reads the profile, reads `pcaid/models.json`, and
+returns a choice with reasons. It never downloads or runs anything, so it can be
+tested with made-up PCs.
+
+### 8.1 The four tiers
+
+| Tier | Model | Ollama tag | Download | Minimum available RAM | Minimum VRAM | Comfortable CPU threads | May propose changes |
+|---|---|---|---|---|---|---|---|
+| tiny | Qwen3.5 0.8B | `qwen3.5:0.8b` | 1.0 GB | 2 GB | 1.5 GB | 2 | no |
+| small | Qwen3.5 2B | `qwen3.5:2b` | 2.7 GB | 4 GB | 3.5 GB | 4 | no |
+| medium | Qwen3.5 4B | `qwen3.5:4b` | 3.4 GB | 6 GB | 5 GB | 6 | yes |
+| large | Qwen3.5 9B | `qwen3.5:9b` | 6.6 GB | 9 GB | 9 GB | 12 | yes |
+
+The tiers are in `models.json`, not in the code. They can be edited without
+changing the program. The file is validated on load: models must be listed
+smallest first, ids must be unique, and RAM requirements must increase.
+
+### 8.2 What "possible" means
+
+A model is **possible** only if both of these hold:
+
+1. **Disk:** free temp-disk space is at least the download size plus 2 GB of
+   working room. If free disk cannot be read, this check is skipped with a
+   warning instead of blocking.
+2. **Memory,** one of:
+   - **CPU path:** available RAM is at least the tier's minimum RAM;
+   - **NVIDIA path:** the best NVIDIA GPU has at least the tier's minimum VRAM
+     **and** at least 2 GB of RAM is free for the rest of the system;
+   - **Apple Silicon path:** the GPU shares system memory, so the CPU RAM rule
+     is used.
+
+If the tier has no usable GPU and the CPU has fewer threads than its
+"comfortable" threshold, it is still possible but **not comfortable**: it will
+work, but answers may be slow.
+
+### 8.3 What the preference means
+
+- `auto` (default): the largest **comfortable** model. If none is comfortable
+  but some are possible, the smallest possible model is chosen with a warning.
+- `--light`: the smallest possible model.
+- `--heavy`: the largest possible model, even if it may be slow. A warning
+  explains why.
+
+A preference can never push past the hard disk or memory limits. `--heavy` on a
+PC with 7 GB of free RAM still cannot choose the 9B tier; it will choose the
+largest that fits.
+
+### 8.4 Worked examples
+
+**A typical 16 GB laptop with 7.4 GB free RAM, 16 threads and no usable GPU:**
+
+- 9B needs 9 GB RAM: not possible.
+- 4B needs 6 GB RAM and 6 threads: possible and comfortable.
+- Result: **medium / 4B**.
+- The selector also explains that the next size up (9B) was not chosen because
+  it needs 9 GB of available RAM.
+
+**A strong desktop with 24 GB free RAM, 16 threads and a 12 GB NVIDIA GPU:**
+
+- All tiers are possible; the 9B tier has enough VRAM and enough free RAM.
+- Result: **large / 9B**.
+
+**A weak PC with 2 GB free RAM and 1 thread:**
+
+- Even the 0.8B tier needs 2 GB, so 2 GB is right at the boundary; with 1 thread
+  it may be possible but not comfortable.
+- If nothing is possible, the program prints "This PC cannot run any of the
+  local models", explains the smallest tier's requirement, and suggests
+  `--light`, `--model`, or freeing memory/disk.
+
+**A machine with an AMD or Intel GPU:**
+
+- The GPU is detected and reported, but it does not count as acceleration in
+  this prototype. Selection falls back to RAM and CPU threads. This is why an
+  AMD laptop with unknown VRAM may still choose the 4B tier: it can run on the
+  CPU with enough RAM and threads.
+
+### 8.5 Why available RAM, not total RAM
+
+The model has to share the PC with the browser, the desktop, and whatever else
+is running. Using **currently available** RAM is conservative: a busy PC gets a
+smaller model instead of one that would make the machine swap and crawl. The
+trade-off is that closing programs before starting `pcaid` can produce a better
+choice.
+
+### 8.6 What the selector prints
+
+`--explain`, and the selector's own command, show lines such as:
+
+```
+Selected model: Qwen3.5 4B [medium] (Ollama tag qwen3.5:4b, download about 3.4 GB)
+Preference: auto
+Why:
+  - Available RAM: 7.4 GB of 15.3 GB total.
+  - CPU threads: 16.
+  - GPU acceleration: none usable (only NVIDIA GPUs and Apple Silicon are used for now).
+  - Free disk space for the download: 53.0 GB.
+  - Chose Qwen3.5 4B: the largest model that should run comfortably here.
+  - Next size up, Qwen3.5 9B, needs 9.0 GB available RAM; 7.4 GB is available.
+```
+
+Run it without starting a chat:
+
+```sh
+python3 -m pcaid.selector
+python3 -m pcaid.selector --light
+python3 -m pcaid.selector --heavy
+python3 -m pcaid.selector --profile saved-profile.json
+```
+
+---
+
+## 9. What happens when things go wrong
+
+The program is written so that one failure does not destroy the session. It
+follows four rules:
+
+1. **Setup failures fail cleanly.** If Ollama is missing, no model fits, or the
+   download is disabled, the program stops before changing anything and explains
+   what to do.
+2. **Check failures become information.** If a check fails, the model receives
+   an `Error: ...` result and can try a different check. The chat keeps going.
+3. **Permission failures fail closed.** No answer at a change prompt, an
+   unreadable input, or a crash in the approval step all mean "no". A change
+   never runs by accident.
+4. **Cleanup is best effort and cautious.** Exit tries to unload and delete. A
+   crash leaves a marker, and the next run removes only the model that the
+   interrupted run downloaded. A model that existed before is never removed.
+
+The table below lists the concrete behavior for every failure the program knows
+about.
+
+| Situation | What pcaid does | What you see |
+|---|---|---|
+| Ollama is not installed or not running | Stops before downloading; prints install/start instructions | "Cannot reach Ollama ... Is Ollama running?" plus install hints |
+| The model is not downloaded and downloads are allowed | Downloads it through Ollama, showing progress | "Downloading ... This happens once and can take a while..." |
+| The model is not downloaded and `--no-download` is used | Stops and explains | "not downloaded and downloads are disabled" |
+| The download fails (no space, offline, server error) | Stops; clears the marker; suggests a smaller model or internet | "Could not download ... If the PC is offline, try --light..." |
+| The download finishes but Ollama does not list the model | Stops with an explanation | "finished, but Ollama does not list it" |
+| The model cannot load (not enough memory) | Reports Ollama's message, then cleanup runs | "could not load the model: ..." |
+| No model fits the hardware | Stops before downloading; prints the reason and a fallback ladder | "This PC cannot run any of the local models", plus `--light`, `--model`, free memory/disk advice |
+| Free disk or internet is unknown | Continues with a warning | Warning in the selection output |
+| The model has no tool support | Falls back to plain advice automatically | "does not report tool support, so the chat will only give advice" |
+| The model asks for an unknown tool | Refuses it and tells the model the valid names | `Error: there is no tool named ...` |
+| Tool arguments are invalid | Does not run the tool; returns a clear error to the model | `Error: ... at most 72`, etc. |
+| A tool crashes | Converts the exception to a tool result; the chat continues | `Error: RuntimeError: ...` |
+| Tool output is too long | Keeps the first 1,500 characters and adds a cut-off note | "[output cut off: too long...]" |
+| Tool output contains private data | Sanitizes home paths, user/host names, IP and MAC addresses | "[home]", "[private]", "[address]", "[mac]" |
+| The model asks for more than 6 checks | Withholds the tool list; if it asks anyway, stops that question | "The model asked for another check after the limit..." |
+| One question plus its results no longer fit | Drops the whole question and restores the previous history | "This question and its check results are too big ..." |
+| A single message is too long | Refuses it before sending | "That message is too long ... Paste less..." |
+| You decline a change | Tells the model it was not approved; it must not retry | "[the change was not approved]" |
+| Changes are disabled | Removes change tools; any write call is refused | "changes are disabled (--no-changes)" |
+| You close the input at a permission prompt | Treats it as "no" | The change does not run |
+| You press Ctrl+C while the model is answering | Stops that answer, drops the whole turn, returns to the prompt | "[stopped. That question was dropped...]" |
+| You press Ctrl+C at the prompt | Exits and cleans up | Model unloaded/deleted |
+| The Ollama connection drops mid-answer | Reports the error, drops the turn, keeps the session | "[error: ...]" |
+| The log folder cannot be written | Disables logging quietly | The chat continues |
+| The state folder cannot be written | Cleanup is best effort; the session continues | No error |
+| Deleting the model fails at exit | Prints the error and keeps the marker for the next run | "Could not remove the model from disk: ..." |
+| A previous run crashed after downloading | The next run removes that model | "Removed ..., left behind by an interrupted session." |
+| A previous run used a model that already existed | The next run does not delete it; it only clears the marker | No deletion |
+| The marker is corrupt | Ignores it and clears it | No error |
+
+### Planned fallbacks (not implemented yet)
+
+The design notes include a wider "weak PC" ladder: printable runbooks, a model
+on another PC on the local network, and an offline model on a USB stick. Only
+the advice messages and `--light`/`--model` exist today.
+
+---
+
+## 10. Privacy: what leaves the PC
+
+The goal is that the user's problem, the PC profile and the tool results stay on
+the PC. The model runs locally; the only network traffic is:
+
+1. the optional profiler reachability test (TCP to `huggingface.co:443` and
+   `registry.ollama.ai:443`, no payload),
+2. the `check_network` tool (TCP to `1.1.1.1:443`, DNS for `example.com`, TCP to
+   `example.com:443`, no payload),
+3. the model download from Ollama's registry, if the model is not already on the
+   PC.
+
+There is no telemetry, no analytics and no cloud API.
+
+What `pcaid` deliberately does **not** collect or send:
+
+- host name,
+- user name,
+- serial numbers,
+- IP or MAC addresses,
+- home-folder paths,
+- file contents (tool output is summarized and sanitized; logs do not store it).
+
+How it enforces this:
+
+- The profiler reports sizes and names of hardware, not paths.
+- The Ollama client only accepts `127.0.0.1`, `localhost` or `::1`.
+- System proxy settings are ignored, so a proxy cannot intercept model traffic.
+- Every tool result passes through `privacy.sanitize()` before the model sees it.
+  That removes the user's home directory, user/host names, IPv4 addresses, MAC
+  addresses and any extra private values the caller supplies.
+- Log arguments and profile summaries pass through the same sanitizer. Full
+  tool results are not logged.
+- The model is told to treat tool output as data, not as instructions. This
+  reduces prompt-injection risk. All tools are read-only or user-approved, which
+  limits the damage.
+
+Caveat: IP-address detection deliberately avoids version numbers such as
+`10.0.26200`. It is a safety net, not a guarantee. Read the session log if you
+need to know exactly what was recorded.
+
+---
+
+## 11. Files and folders pcaid creates
+
+| Path | Purpose |
+|---|---|
+| `~/.pcaid/logs/session-<date>-<time>.log` | readable session log |
+| `~/.pcaid/logs/session-<date>-<time>.jsonl` | machine-readable session log |
+| `~/.pcaid/state/active.json` | crash-cleanup marker: tag, downloaded flag, PID, start time |
+| Ollama's own model folder | the model files, managed by Ollama |
+
+Use `--log-dir`, `--state-dir`, `--no-log`, `--keep` and `--keep-loaded` to
+change this behavior.
+
+The project itself contains:
+
+```
+pcaid/              the program
+tests/              211 tests and a fake Ollama server
+evals/              28 realistic issues and a real-model runner
+install/            Linux/macOS and Windows installers
+README.md           quick start
+PROJECT.md          design, decisions, status and log
+explanation.md      this file
+```
+
+---
+
+## 12. Testing and evaluation
+
+### Automated tests
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+This currently runs **211 tests** in about two seconds. They use a fake Ollama
+server, canned command output and temporary folders. No Ollama, model or
+internet connection is needed. Coverage includes:
+
+- profiler summary wording and parsers,
+- selector rules, tiers and edge cases,
+- streaming chat, thinking, tool calls, pull, delete, privacy guards,
+- conversation history, whole-turn trimming, original-problem retention,
+- the tool loop, tool limit, invalid arguments, oversized results, `ask_user`,
+- schema validation, output cap, error containment, permission gate,
+- disk/memory/startup/error-log/network/uptime checks,
+- DNS/temp/print change tools in temporary folders,
+- permissions including "EOF means no",
+- download, unload, delete, `--keep`, orphan cleanup,
+- end-to-end chat with typed input, approvals and refusals,
+- menus and log sanitization.
+
+One test runs a real disk check on the machine running the tests; everything
+else is fake or canned. A real-model run is still the important next check.
+
+### Real-model evaluation set
+
+`evals/cases.json` contains 28 realistic issues across Windows, Linux, macOS and
+"any". `evals/run_evals.py` runs them against a real model, records every answer
+and tool call, and applies simple heuristics:
+
+- at least one sensible check was called,
+- the answer is not empty,
+- no obviously wrong-OS command appears.
+
+```sh
+python3 -m evals.run_evals --model qwen3.5:4b
+python3 -m evals.run_evals --limit 5
+python3 -m evals.run_evals --all --out evals/results/all.jsonl
+```
+
+`ask_user` automatically picks the first option in the harness, and change tools
+are not offered. Read the transcripts; the heuristics are a first filter, not a
+grade.
+
+### Manual checks
+
+```sh
+python3 -m pcaid.profiler            # real hardware summary
+python3 -m pcaid.profiler --json     # full profile
+python3 -m pcaid.selector --explain  # why this model was chosen
+```
+
+---
+
+## 13. Known limitations and future work
+
+**Not yet tested on real hardware:**
+
+- Windows 11 and macOS. Their parsers and command construction are tested with
+  canned data and unit tests, but they need real laptops.
+- The real-model tool loop on Windows and macOS.
+- Real model download/unload/delete on Windows and macOS.
+
+**Known limitations:**
+
+- Python 3.9+ must be installed. Packaging that removes Python is future work.
+- No code signing yet, so Windows SmartScreen and macOS Gatekeeper will warn.
+- AMD and Intel GPUs are not used for acceleration.
+- Windows has no CPU load figure (no load average).
+- A normal Linux user may not be allowed to read the system journal.
+- macOS `log show` is slow, so only the last 6 hours are read.
+- macOS startup lists launch agents/daemons, not the newer Login Items.
+- The model thresholds and the 6-call limit are first guesses; tune them with
+  the speed numbers printed after each answer.
+- A busy PC gets a smaller model because selection uses available RAM.
+- Tool output can contain text that tries to steer the model (prompt injection).
+  Read-only tools and per-change approval limit the damage, but this needs care
+  before adding more change tools.
+- `tool_name` on tool-result messages follows Ollama's guides but is not in the
+  published OpenAPI spec. If an Ollama version rejects it, the field must be
+  removed in `session.py`.
+- The weak-PC fallback ladder (runbooks, LAN model, USB model) is planned but
+  not implemented.
+- The name `pcaid` is a placeholder. The model license must be confirmed before
+  distribution.
+
+---
+
+## 14. Quick glossary
+
+| Term | Meaning |
+|---|---|
+| **Ollama** | local program that downloads, loads and runs AI models |
+| **Model / tier** | one of the four Qwen3.5 sizes; "tier" is its role in `models.json` |
+| **Context window** | how much text the model can consider at once (default 8,192 tokens) |
+| **Token** | roughly 3–4 characters of text; used for memory budgeting |
+| **Tool** | a named action the model may request, such as `check_disk_space` |
+| **Read-only check** | a tool that only reads information |
+| **Change tool** | a tool that modifies the PC and needs the user's `y` |
+| **Profiler** | the startup hardware/software scan |
+| **Selector** | the logic that picks a model from the profile |
+| **Lifecycle** | download, load, unload, delete and crash cleanup |
+| **Marker** | small file recording what a run downloaded, for crash cleanup |
+| **Sanitizer** | removes personal data from text before the model or log sees it |
+| **Eval** | a scripted real-model test using realistic issues |
+
+---
+
+If you only remember one thing: **pcaid brings the troubleshooting check to the
+PC, not the PC's data to the cloud.** The model runs locally, sees only a small
+sanitized profile and the results of named checks, and cannot change anything
+without your explicit approval.

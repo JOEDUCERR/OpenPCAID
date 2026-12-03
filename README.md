@@ -7,14 +7,18 @@ model **on the PC itself**, lets it call a fixed set of read-only checks, and
 guides the user through a fix. When the session ends it unloads the model,
 removes the downloaded files (unless `--keep`) and leaves a readable log.
 
-Nothing the user types is sent anywhere. The only outbound calls in the whole
-program are two TCP connection tests and one DNS lookup made by the
-`check_network` tool; no data is sent.
+Nothing the user types is sent anywhere. Apart from the model download and the
+profiler's optional reachability probe, the only outbound calls are the three
+small connection/DNS tests in the `check_network` tool; no data is sent.
 
-> Status: complete prototype (steps 1-7 and 9 of `PROJECT.md`). The code and
-> the tests are finished, but the full chat has **not yet been run against a
-> real model on this machine** because Ollama is not installed here. See
-> [Status and limitations](#status-and-limitations).
+> Status: complete prototype (steps 1-9 of `PROJECT.md`). The first real
+> end-to-end run on Linux succeeded: it downloaded a mid-sized model, used the
+> read-only checks to find that a model process was using memory, and Ctrl+C
+> unloaded and removed the model. Windows and macOS still need real-hardware
+> runs. See [Status and limitations](#status-and-limitations).
+>
+> For a plain-language explanation of every feature, check, failure path and
+> model-selection rule, read [explanation.md](explanation.md).
 
 ---
 
@@ -299,15 +303,23 @@ the transcripts; the checks are a first filter, not a grade.
 
 ## Status and limitations
 
-**Written, tested with fakes, waiting for a real-world check:**
+**Validated on real hardware (Linux, 2026-12-03):**
 
-- The full tool loop with a real Qwen3.5 model (4B first, then 2B and 0.8B).
-  Does it call tools correctly, stop after enough checks, use `ask_user`, and
-  give better answers than step 3's "please run this command"?
-- The Windows and macOS checks on real machines. Their command output parsers
-  are tested with canned data, but they need a real Windows 11 laptop and a Mac.
-- Real model download, unload and deletion through Ollama (the fake covers the
-  protocol).
+- A real model was downloaded through Ollama, loaded, and used to call the
+  read-only checks. It identified a model process using memory as a likely cause
+  of the slowdown.
+- Ctrl+C at the prompt unloaded the model and removed the downloaded files.
+- The Linux read-only checks ran against the real PC.
+
+**Still waiting for a real-world check:**
+
+- Windows and macOS. Their command output parsers are tested with canned data,
+  but they need a real Windows 11 laptop and a Mac.
+- Tool-calling quality of the 2B and 0.8B tiers, and whether `ask_user` is used
+  well in a real conversation. The first successful run used the mid-sized tier.
+- Real model download/unload/delete on Windows and macOS.
+- The 28-case evaluation set has not yet been run as a batch against a real
+  model.
 - Whether `tool_name` on `tool` messages is accepted by every Ollama version. It
   follows Ollama's guides but is not in the published OpenAPI spec. If a version
   rejects it, remove that field in `session.py`.
@@ -336,7 +348,8 @@ the transcripts; the checks are a first filter, not a grade.
 
 ```
 PROJECT.md              design, decisions, status and log
-README.md               this file
+README.md               quick start
+explanation.md          plain-language guide to every feature and check
 pyproject.toml          optional pip install
 pcaid/
   __main__.py           python -m pcaid

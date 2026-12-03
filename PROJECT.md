@@ -83,18 +83,19 @@ IT experience.
 - [x] 1. Profiler: hardware/software facts as compact JSON + short text summary
 - [x] 2. Model selector: pure function (profile + preference -> model or none), config-driven
 - [x] 3. Chat loop. Ran on real Ollama (Ubuntu); analysis is good, it asks the user to run commands (expected before tools)
-- [~] 4. Read-only tools + tool-calling loop + ask_user menu. Tested with a fake Ollama and the real checks on Linux. **Not yet run with a real model; Windows and macOS checks not yet run on real machines**
-- [~] 5. Permission layer + command log + changing tools (DNS cache, temp files, print service). Tested with fakes and in temporary folders; real Windows/macOS runs pending
+- [~] 4. Read-only tools + tool-calling loop + ask_user menu. The real model called the read-only checks successfully on Linux and found the cause of a slowdown. `ask_user` and the 2B/0.8B tool quality have not been seen in a real run; Windows and macOS checks are still canned-output only
+- [~] 5. Permission layer + command log + changing tools (DNS cache, temp files, print service). Tested with fakes and in temporary folders; real Windows/macOS runs and a real approved change pending
 - [~] 6. Terminal UI: streaming output and plain option menus are done. Live status, arrow-key menus and a full-screen layout are not
-- [~] 7. Lifecycle: download, unload, crash-safe cleanup, `--keep`, orphan sweep. Tested against the fake Ollama; real download/delete pending
+- [~] 7. Lifecycle: download, unload, crash-safe cleanup, `--keep`, orphan sweep. Real download, unload and deletion confirmed on Linux (2026-12-03); the crash sweep is still fake-server tested
 - [~] 8. Packaging: `pyproject.toml`, Linux/macOS and Windows installers. No code signing, no VM matrix, no real Mac test
-- [~] 9. Evaluation set: 28 realistic issues + a runner. Written; not yet run against a real model
+- [~] 9. Evaluation set: 28 realistic issues + a runner. Written; not yet run as a batch against a real model
 
 ## 5. Layout
 
 ```
 PROJECT.md
 README.md
+explanation.md      # plain-language guide for users and support staff
 pyproject.toml
 pcaid/
   __init__.py
@@ -207,7 +208,9 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
   fit even alone, the question is dropped with a message ("ask a narrower question, or /reset").
 - `/info` shows the context size Ollama is really running with (from `/api/ps`) and the tools on.
 
-## 9. Real measurements (Ubuntu desktop, first real run, 2026-11-11)
+## 9. Real measurements
+
+### Ubuntu desktop, 2026-11-11 (step 3, before tools)
 
 | model | speed | first load | notes |
 |---|---|---|---|
@@ -218,14 +221,25 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
   output for that machine, so the speeds cannot yet be tied to hardware.
 - After the step-3 fixes the owner reported: it analyzes the issue well and asks the user to run
   commands. The echo line, Markdown and 2B-on-Linux fixes were not reported individually.
-- Step 4-9 have not been measured with a real model yet.
+
+### Arch Linux desktop, 2026-12-03 (first full tool and lifecycle run)
+
+- The owner ran `python3 -m pcaid "my laptop has been slow since yesterday"`.
+- The selector chose a mid-sized model and `pcaid` downloaded it through Ollama.
+- The model called the read-only checks and identified a model process that was using memory as
+  a likely cause of the slowdown.
+- Pressing Ctrl+C at the prompt unloaded the model and removed the downloaded files, as designed.
+- Speed numbers, model tier name and exact tool sequence were not recorded.
+- Not yet seen in a real run: `ask_user`, an approved change, the 2B/0.8B tool loop, and the
+  batch evaluation set.
 
 ## 10. Open questions and known limitations
 
-- **The full chat has never run with a real model.** Check on a real machine: does Qwen3.5
-  (4B first, then 2B and 0.8B) call tools correctly with this list; does it stop after enough
-  checks; does `ask_user` get used for real decisions; are answers better than step 3's
-  "please run this command"; does it respect the permission prompts.
+- **The full tool loop has run once with a real model on Linux, but not broadly yet.** It worked
+  on the mid-sized tier. Next: does Qwen3.5 2B/0.8B call tools correctly with this list; does it
+  stop after enough checks; does `ask_user` get used for real decisions; does an approved change
+  work; are answers better than step 3's "please run this command"; does it respect the permission
+  prompts. Also run `evals/run_evals.py` as a batch and record the transcripts.
 - **Windows and macOS checks are only tested with canned command output.** Run each on the
   Windows laptop and a Mac: `pcaid --show-tool-output "..."` or call the functions directly.
   The end-to-end test runs `check_disk_space` for real on whatever machine runs the tests.
@@ -287,6 +301,14 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
 
 ## 12. Log (newest first)
 
+- **2026-12-03**: Wrote `explanation.md`, a plain-language guide for users and support staff.
+  It covers what each feature does, how to install and run it, every command-line flag, the
+  background profiler checks (per OS), the AI-facing tools (including the three change tools),
+  the full failure/fallback table, privacy, the files the program creates, tests and evals, and
+  the hardware-to-model selection rules with worked examples. Also updated `README.md` status
+  after the owner's confirmed Linux run (download, tools, Ctrl+C unload/delete) and added the
+  guide to the project layout. `PROJECT.md` status, measurements and open questions now record
+  that run. No code changed; tests re-run after the docs pass.
 - **2026-12-03**: Complete build from scratch at the workspace root. New package modules:
   `privacy.py`, `toolbox.py`, `checks.py`, `actions.py`, `permissions.py`, `logbook.py`,
   `runtime.py`, `ui.py`, `__main__.py`; rewritten `profiler.py`, `selector.py`,
