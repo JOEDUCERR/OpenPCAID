@@ -82,6 +82,22 @@ IT experience.
 | `--keep` and `--keep-loaded` are accepted as deprecated no-ops | Done |
 | Automatic model download through the local Ollama API | Done |
 | Phase 1 real Linux smoke runs done (chat, read-only tool call, `--unload`); Windows/macOS/AMD/Intel and Python 3.13/3.14/3.15 still needed | Known gap |
+| Phase 2: extend Phase 1, do not redesign; preserve local-only, read-only default, approval gate, no shell, no elevation and privacy rules | Done |
+| Phase 2 diagnostics live in `diagnostics.py` with one central registry: category, OS support, permission, argument schema, timeout, output limit, privacy, availability, failure behaviour | Done |
+| Phase 2 adds CPU/performance, storage health, layered network, services, battery/power, thermal/hardware and printer diagnostics | Done |
+| Diagnostic results are structured; missing measurements are `not_applicable`/`unavailable`, never zero; legacy `checks.py` text remains for compatibility | Done |
+| Report schema version `1.0`: metadata, problem, checks, findings, assessment, recommendations, actions, verification, final outcome | Done |
+| Measured evidence is separate from model interpretation; invalid model JSON is rejected and the deterministic report is kept | Done |
+| Evidence and finding references are validated before save/export | Done |
+| Employee mode is the default; technician mode uses the same engine and report model with more read-only detail | Done |
+| Technician authorization requires a protected policy file; a CLI flag or user name alone never authorizes modifications; fail closed | Done |
+| Unauthorized technician keeps enhanced read-only diagnostics and has modifying tools disabled | Done |
+| Verification mapping is application-controlled for `flush_dns_cache`, `clear_temp_files`, `restart_print_spooler`; statuses are separate from execution status | Done |
+| Verification never modifies or retries; missing measurements are `NOT_AVAILABLE` | Done |
+| Support bundle has a manifest, SHA-256 hashes, redaction preview, explicit consent, fixed safe names, owner-only permissions and no upload | Done |
+| Output cap remains 1,500 characters by default, with per-tool limits and a hard 6,000-character ceiling | Done |
+| Phase 2 real Linux validation covers diagnostics, modes, reports, export and one approved change with `VERIFIED_SUCCESS`; Windows/macOS and a real protected policy remain NOT TESTED | Known gap |
+| Do not start Phase 3 (GUI, dashboard, remote management, telemetry, cloud inference) | Agreed |
 | Weak-PC fallback ladder: no-AI runbooks, tiny model, remote model on LAN, offline model from USB | Proposed (only `--light` / `--model` advice exists) |
 | Prototype on Ollama behind a runtime interface; later swap to llama.cpp in a temp folder | Proposed |
 
@@ -96,6 +112,7 @@ IT experience.
 - [~] 7. Lifecycle: persistent cache, guarded session registry, `--unload`, legacy-marker cleanup. Fake-server tested; real Phase 1 hardware validation pending
 - [~] 8. Packaging: `pyproject.toml` (Python 3.12+), Linux/macOS and Windows installers. No code signing, no VM matrix, no real Mac test
 - [~] 9. Evaluation set: 28 realistic issues + a runner. Written; not yet run as a batch against a real model
+- [~] 10. Phase 2: expanded diagnostics, structured reports, post-fix verification, support-bundle export and employee/technician modes. Implemented and tested on Linux, including a real approved `clear_temp_files` change with `VERIFIED_SUCCESS`; Windows/macOS, a real protected technician policy and real DNS/print verification remain NOT TESTED
 
 ## 5. Layout
 
@@ -111,22 +128,29 @@ pcaid/
   selector.py        # step 2: choose a model from the profile
   models.json        # step 2: model tiers and estimator metadata
   ollama_client.py   # step 3: local Ollama (chat, tools, pull, unload, version)
-  prompts.py         # step 3/4: tools, plain and small-model prompts
-  session.py         # step 3/4: turns, context budget, tool loop
-  toolbox.py         # step 4: tool specs, validation, sanitizing, output cap
+  prompts.py         # step 3/4: employee/technician, tools, plain and small-model prompts
+  session.py         # step 3/4: turns, context budget, tool loop, evidence retention
+  toolbox.py         # step 4: tool specs, validation, registry metadata, evidence, verification hook
+  diagnostics.py     # Phase 2: read-only collectors + central diagnostic registry
   checks.py          # step 4: read-only checks per OS + ask_user
+  reports.py         # Phase 2: report schema, deterministic findings, renderers
+  verification.py    # Phase 2: fixed before/after probes and status comparison
+  support_bundle.py  # Phase 2: redacted support-bundle preview and export
+  modes.py           # Phase 2: employee/technician authorization and policy validation
   actions.py         # step 5: DNS cache, temp files, print service
   permissions.py     # step 5: read_only / approval_required / privileged / blocked
   logbook.py         # step 5: readable + JSONL log, owner-only, retention
   privacy.py         # redact names, paths, addresses, secrets
   runtime.py         # step 7: persistent cache, unload, guarded session registry
   ui.py              # plain terminal menu/confirm helpers
-  chat.py            # the terminal program
+  chat.py            # the terminal program, /report and /export-report
 tests/
   fake_ollama.py     # fake server (not part of the product)
   test_profiler.py, test_selector.py, test_ollama_client.py, test_session.py,
   test_chat.py, test_toolbox.py, test_checks.py, test_actions.py,
-  test_permissions.py, test_runtime.py, test_privacy.py, test_ui.py
+  test_permissions.py, test_runtime.py, test_privacy.py, test_ui.py,
+  test_diagnostics.py, test_reports.py, test_verification.py,
+  test_support_bundle.py, test_modes.py
 evals/
   cases.json         # 28 realistic issues
   run_evals.py       # real-model harness
@@ -134,6 +158,7 @@ install/
   install.sh, install.ps1
 docs/
   PHASE1_VALIDATION.md  # test matrix and remaining hardware commands
+  PHASE2_VALIDATION.md  # Phase 2 diagnostics, reports, modes, verification and export
 ```
 
 Commands (from the project root):
@@ -144,11 +169,16 @@ Commands (from the project root):
     `--no-stats`, `--unload`, `--keep-loaded` (deprecated), `--keep`
     (deprecated), `--no-download`, `--max-tools N`, `--ollama-url`,
     `--log-dir`, `--log-retention-days`, `--state-dir`, `--no-log`, `--plain`,
-    `--explain`, `--no-network`
-  - Inside the chat: `/help`, `/info`, `/tools`, `/system`, `/log`, `/reset`, `/exit`
+    `--explain`, `--no-network`, `--mode employee|technician`,
+    `--technician-policy PATH`
+  - Inside the chat: `/help`, `/info`, `/tools`, `/system`, `/log`, `/reset`,
+    `/report`, `/report technician`, `/report save`, `/export-report [PATH]`,
+    `/mode`, `/exit`
+- `python -m pcaid export-report [REPORT]` with `--list`, `--out`, `--mode`,
+  `--report-dir`, `--yes`, `--overwrite`, `--plain`
 - `python -m pcaid.profiler` (summary), `--json`, `--no-network`
 - `python -m pcaid.selector` (probe this PC, auto), `--light`, `--heavy`, `--ctx N`, `--table`, `--profile FILE`
-- `python -m unittest discover -s tests -v` (272 tests, about four seconds)
+- `python -m unittest discover -s tests -v` (343 tests, about four seconds)
 - `python -m evals.run_evals --model qwen3.5:4b` (real model required)
 
 ## 6. Selector rules (current)
@@ -187,22 +217,30 @@ Permissions are identical for every tier.
 
 ## 7. The tools
 
-The model can call these. Every argument is validated; every result is sanitized and
-capped at 1,500 characters. Output never contains user names, home folders, the PC's
-name or IP/MAC addresses.
+The model can call these. Every argument is validated; every result is sanitized
+and capped (1,500 characters by default, a per-tool registry limit where
+declared, never above 6,000). Output never contains user names, home folders,
+the PC's name or IP/MAC addresses.
 
 | tool | tier | reports / changes | Linux | macOS | Windows |
 |---|---|---|---|---|---|
-| `check_disk_space` | read_only | free / total per disk | `df -hP` | same | fixed drives (Windows API) |
+| `check_disk_space` | read_only | free / total per disk, best-effort health | `df -hP` + storage | same | fixed drives (Windows API) |
 | `check_memory_and_programs` | read_only | RAM, CPU load, top 8 programs by memory | `/proc/meminfo`, `ps` | `vm_stat`, `ps` | Windows API, `tasklist` (no CPU load) |
 | `check_startup_programs` | read_only | names of login programs | autostart `.desktop` | LaunchAgents/Daemons | registry Run keys + Startup folders |
 | `check_recent_errors(hours 1-72)` | read_only | last 25 error lines | `journalctl -p err` | `log show` (max 6 h) | `Get-WinEvent` System + Application |
 | `check_network` | read_only | connect by address, DNS, connect by name, proxy, verdict | stdlib | stdlib | stdlib |
 | `check_uptime_and_reboot` | read_only | time since restart, restart pending | `/proc/uptime`, reboot marker | `sysctl kern.boottime` (pending unknown) | tick count + registry markers |
+| `check_cpu_performance` | read_only | short CPU sample, per-core, load, top CPU programs | `/proc/stat`, `ps` | `top`, `ps` | performance counters |
+| `check_storage_health` | read_only (technician) | filesystems, inodes, read-only mounts, SMART/disk health | `df`, `smartctl` if present | `df`, `smartctl` if present | `Get-PhysicalDisk` |
+| `check_network_layers` | read_only (technician) | adapters, IP, gateway, DNS, external reachability, proxy/restricted indications | `ip`, `/proc`, stdlib | `ifconfig`, `route`, `scutil` | `Get-NetAdapter`, `Get-NetIPConfiguration` |
+| `check_system_services` | read_only (technician) | failed/selected services | `systemctl` | `launchctl` | `Get-Service` |
+| `check_battery_power` | read_only | battery presence, charge, power source, health | `/sys/class/power_supply` | `pmset`, `ioreg` | `Win32_Battery` |
+| `check_thermal_status` | read_only (technician) | temperatures, fans, throttling where exposed | thermal sysfs/hwmon | `pmset -g therm` | thermal zones + CPU clocks |
+| `check_printer_status` | read_only | printers, default, service state, queued jobs | `lpstat` + cups | `lpstat` + launchd | `Get-Printer` + Spooler |
 | `ask_user(question, options)` | read_only | the user's answer (2-4 options or typed) | menu | menu | menu |
-| `flush_dns_cache` | approval_required | clears the DNS cache | `resolvectl`/`systemd-resolve`/`nscd` | `dscacheutil`, `killall mDNSResponder` | `ipconfig /flushdns` |
-| `clear_temp_files(days, max_mb)` | approval_required | deletes old user temp files | user temp | user temp | `%TEMP%` / `%LOCALAPPDATA%\Temp` |
-| `restart_print_spooler` | privileged | restarts the print service; pcaid refuses and tells the user | `systemctl restart cups` | `launchctl kickstart cupsd` | `Restart-Service Spooler` |
+| `flush_dns_cache` | approval_required | clears the DNS cache; verified by a fixed name lookup | `resolvectl`/`systemd-resolve`/`nscd` | `dscacheutil`, `killall mDNSResponder` | `ipconfig /flushdns` |
+| `clear_temp_files(days, max_mb)` | approval_required | deletes old user temp files; verified by temp free space | user temp | user temp | `%TEMP%` / `%LOCALAPPDATA%\Temp` |
+| `restart_print_spooler` | privileged | restarts the print service; pcaid refuses and tells the user; verification comparison exists | `systemctl restart cups` | `launchctl kickstart cupsd` | `Restart-Service Spooler` |
 
 How a question is answered: send system + history + tool list -> the model answers or
 asks for tools -> validate, check permission, run -> results go back -> repeat (max 6
@@ -266,6 +304,28 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
   was **not performed** in this environment. The exact commands and the PASS/FAIL/NOT TESTED
   matrix are in `docs/PHASE1_VALIDATION.md`.
 
+### Phase 2 real Linux validation, 2026-12-04
+
+- Host as above (Ubuntu 24.04.4, Python 3.12.3, Ollama 0.32.14, `qwen3:8b`).
+- All 13 Phase 2 diagnostic tools ran through the real toolbox. CPU, storage,
+  layered network, services, thermal and printer checks returned real values;
+  battery correctly returned `not_applicable` on the desktop; missing SMART data
+  was a warning, not a fake healthy result.
+- A report built from those 13 real results validated with no schema errors,
+  produced one finding and rendered in both employee and technician form.
+- `--mode technician` without a policy produced detailed read-only diagnostics
+  and printed that modifications were disabled.
+- `/report save` wrote an owner-only report. `/export-report` cancelled without
+  consent; a confirmed `export-report` wrote a `0600` bundle with a valid
+  manifest and SHA-256 hashes.
+- A real approved `clear_temp_files` change deleted two controlled 1 MiB temp
+  files. Independent before/after measurement reported `VERIFIED_SUCCESS` with a
+  2 MiB free-space increase. The report outcome was
+  `ISSUE_PARTIALLY_RESOLVED` because no diagnostic baseline check had run.
+- Real `flush_dns_cache` verification, real print-service verification, a real
+  protected technician policy, Windows 11, macOS and Python 3.13/3.14/3.15 were
+  **not run**. See `docs/PHASE2_VALIDATION.md` for the matrix and commands.
+
 ## 10. Open questions and known limitations
 
 - **The full tool loop has run once with a real model on Linux, but not broadly yet.** It worked
@@ -281,6 +341,23 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
   user temp folder).
 - `tool_name` on tool-result messages follows Ollama's guides but is not in the published
   OpenAPI spec. If an Ollama version rejects it, remove that field in `session.py`.
+- **Phase 2 is Linux-validated, not cross-platform-validated.** Windows 11 and
+  macOS collectors are canned-output tested only. SMART, thermal, fan, battery
+  and service data vary by hardware and privilege; missing data is reported as
+  unavailable, never as healthy.
+- **Technician mode is fail-closed.** The policy must be in a protected
+  administrator-controlled location and pass schema, ownership and write-
+  permission checks. A real administrator-installed policy was not tested on
+  this host. A CLI flag or user name alone never grants modifications.
+- **`restart_print_spooler` cannot execute inside pcaid.** It is `privileged`
+  and refused by design; the verification comparison is unit-tested only.
+- **Verification is not a guarantee that the original problem is fixed.** It
+  proves that the action changed the measured condition. Reports are snapshots
+  from a short, bounded window.
+- **Support-bundle redaction is a safety net, not a guarantee.** The preview and
+  explicit consent remain the primary control; the archive is never uploaded.
+- **`check_network_layers` uses fixed application-chosen probes only.** It does
+  not scan ports, hosts or the local network.
 - Tool-call quality of the small models is unknown. Both small tiers get the same tool list;
   they could be given fewer tools.
 - No per-program CPU list; only load average (Linux/macOS). Windows has no CPU figure.
@@ -376,6 +453,25 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
 
 ## 12. Log (newest first)
 
+- **2026-12-04 (Phase 2)**: Added expanded diagnostics, structured reports,
+  post-fix verification, support-bundle export and employee/technician modes.
+  New modules: `diagnostics.py`, `reports.py`, `verification.py`,
+  `support_bundle.py`, `modes.py`; extended `toolbox.py`, `session.py`,
+  `actions.py`, `prompts.py`, `chat.py`, `ui.py`. Diagnostics now have a central
+  registry (category, OS, permission, argument schema, timeout, output limit,
+  privacy, availability, failure behaviour). Reports use schema `1.0` and keep
+  measured evidence separate from model interpretation; invalid model JSON is
+  rejected. Verification maps `flush_dns_cache`, `clear_temp_files` and
+  `restart_print_spooler` to fixed read-only probes with six statuses. Support
+  bundles have a manifest, SHA-256 hashes, a redaction preview, explicit consent,
+  fixed safe names and `0600` permissions. Technician mode requires a protected
+  policy and fails closed; a flag alone never grants modifications. Real Linux
+  validation covered all 13 diagnostic tools, a validated report, employee and
+  unauthorized-technician modes, report save, bundle export and a real approved
+  `clear_temp_files` change with `VERIFIED_SUCCESS` (2 MiB measured increase).
+  The suite is now 343 tests. Windows 11, macOS, a real protected policy, real
+  DNS/print verification and Python 3.13/3.14/3.15 remain NOT TESTED; see
+  `docs/PHASE2_VALIDATION.md`.
 - **2026-12-04 (GPU fault during validation)**: The default `pcaid` run
   downloaded `qwen3.5:9b` and then failed to load it. The kernel log showed
   Xid 31/32/8 on GPU 1 (PCI `04:00.0`, Gigabyte 1080 Ti); a direct CUDA probe

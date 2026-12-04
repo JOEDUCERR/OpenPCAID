@@ -83,6 +83,23 @@ _SMALL_CHANGE_ALLOWED = ("- You may propose a change with a change tool; the use
                           "Never say a change was done unless the tool says so.")
 _SMALL_CHANGE_READONLY = "- You cannot change this PC. Explain fixes; the user applies them."
 
+_EMPLOYEE_MODE_NOTE = """\
+MODE: EMPLOYEE
+- Use plain language and explain any technical term you must use.
+- Prefer practical next steps over raw measurements. Mention a measurement only when it helps the user understand the problem.
+- Ask one useful follow-up question at a time.
+- Do not overwhelm the user with a long list of checks or numbers."""
+
+_TECHNICIAN_MODE_NOTE = """\
+MODE: IT TECHNICIAN
+- Use precise technical language and cite the actual measured values from check results.
+- Separate measured facts from hypotheses, and name uncertainty and alternative explanations.
+- Include relevant operating-system details, tool status and bounded error evidence.
+- Never present an assumption as a measurement, and never claim a fix is verified unless the application's verification result says so."""
+
+_TECHNICIAN_READONLY_NOTE = """\
+- Technician authorization could not be verified, so this session is extended read-only. Modifying operations are disabled."""
+
 ORIGINAL_PROBLEM_NOTE = """
 THE USER'S ORIGINAL PROBLEM (their first messages are no longer in the conversation)
 {issue}
@@ -112,6 +129,8 @@ def build_system_prompt(
     variant: str = "tools",
     allow_changes: bool = False,
     max_tool_calls: int = 6,
+    mode: str = "employee",
+    technician_authorized: bool = True,
 ) -> str:
     """Rules plus the PC facts. This part is fixed for the whole session."""
     if variant == "small":
@@ -122,6 +141,13 @@ def build_system_prompt(
     else:
         change_rules = _CHANGE_RULES_ALLOWED if allow_changes else _CHANGE_RULES_READONLY
         rules = _TOOLS_RULES.format(max_tools=max_tool_calls, change_rules=change_rules)
+
+    if mode == "technician":
+        rules = rules + "\n\n" + _TECHNICIAN_MODE_NOTE
+        if not technician_authorized and variant != "plain":
+            rules = rules + "\n" + _TECHNICIAN_READONLY_NOTE
+    elif mode == "employee":
+        rules = rules + "\n\n" + _EMPLOYEE_MODE_NOTE
 
     return (
         rules

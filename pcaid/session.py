@@ -161,6 +161,11 @@ class Session:
         self.tool_calls_used = 0         # for the current question
         self.last_tool_calls = 0         # for the last finished question
         self.started = True
+        # Evidence for the structured report. Each item keeps the ToolResult
+        # and the Tool metadata so the report can describe the check. These
+        # are measured results, separate from the model's answer.
+        self.evidence: list = []
+        self.last_answer: str = ""
 
     # -- context ------------------------------------------------------------
 
@@ -285,6 +290,7 @@ class Session:
 
                 if not calls:
                     completed = True
+                    self.last_answer = assistant["content"]
                     yield SessionStats(
                         prompt_tokens=generated.prompt_tokens,
                         output_tokens=generated.output_tokens,
@@ -325,6 +331,11 @@ class Session:
                                             display)
                     yield ToolDone(result.name, result.display, result.ok, result.content,
                                    result.seconds, result.declined)
+                    self.evidence.append({
+                        "name": call.name,
+                        "tool": self.toolbox.get(call.name) if self.toolbox else None,
+                        "result": result,
+                    })
                     self.history.append({
                         "role": "tool",
                         "tool_name": call.name,

@@ -27,10 +27,8 @@ import platform
 import re
 import shutil
 import socket
-import stat
 import time
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Callable, Optional
 
 from . import checks
@@ -652,6 +650,7 @@ def collect_storage_health(family: str) -> dict:
         "disk_health": health,
         "recent_storage_errors": errors,
         "warnings": warnings,
+        "status": SUCCESS if filesystems else UNAVAILABLE,
     }
 
 
@@ -1241,9 +1240,12 @@ def collect_battery_power(family: str) -> dict:
                     "power_source": _linux_power_source(),
                     "status": NOT_APPLICABLE,
                     "reason": "No battery was reported by the operating system."}
+        source = _linux_power_source()
+        if source is None:
+            states = {(b.get("status") or "").lower() for b in batteries}
+            source = "ac" if states & {"charging", "full"} else "battery"
         return {"present": True, "batteries": batteries,
-                "power_source": "ac" if any(b.get("status") == "Full" for b in batteries)
-                                else "battery",
+                "power_source": source,
                 "status": SUCCESS}
 
     if family == "Darwin":
@@ -1482,6 +1484,7 @@ def collect_thermal_status(family: str) -> dict:
     has_measurement = bool(data.get("temperatures_c")) or bool(
         (data.get("throttling") or {}).get("supported"))
     data["measurement_status"] = SUCCESS if has_measurement else UNAVAILABLE
+    data["status"] = SUCCESS if has_measurement else UNAVAILABLE
     if not has_measurement:
         data.setdefault("reason", "No temperature or throttling sensor was available.")
     return data
@@ -1606,7 +1609,7 @@ def _disk_handler(family: str):
                 warnings.append(data["disk_health"].get("reason") or
                                 "Disk health was not available.")
             return _legacy_tool_result("check_disk_space", family, started, summary,
-                                       {"filesystems": filesystems,
+                                       {"filesystems": filesystems[:8],
                                         "disk_health": data.get("disk_health")},
                                        status=status, warnings=warnings)
         except DiagnosticError as exc:
@@ -1656,16 +1659,21 @@ def _uptime_handler(family: str):
     return handler
 
 
-def _structured_handler(name: str, family: str, collector: Callable[[], dict],
-                        summary: Optional[Callable[[dict], str]] = None):
+def _structured_handler(name: str, family: str, collector: Callable[..., dict],
+                        summary: Optional[Callable[[dict], str]] = None,
+                        wants_args: bool = False):
     def handler(_args, _ctx):
         started = time.monotonic()
         try:
-            data = collector()
+            data = collector(_args) if wants_args else collector()
         except DiagnosticError as exc:
             return make_result(name, family or platform.system(), started,
                                data={}, status=exc.status, errors=[str(exc)],
                                complete=False)
+        except Exception as exc:  # structured failure, never a traceback
+            return make_result(name, family or platform.system(), started,
+                               data={}, status=ERROR,
+                               errors=[f"{type(exc).__name__}: {exc}"], complete=False)
         status = data.pop("status", SUCCESS) if isinstance(data, dict) else SUCCESS
         warnings = data.pop("warnings", []) if isinstance(data, dict) else []
         if status in (NOT_APPLICABLE,):
@@ -1691,7 +1699,7 @@ def _no_args() -> dict:
     return {"type": "object", "properties": {}, "additionalProperties": False}
 
 
-def _network_layers_args(probe_external: bool = True) -> dict:
+def _network_layers_args() -> dict:
     return {
         "type": "object",
         "properties": {
@@ -1709,7 +1717,7 @@ def _specs(family: str) -> list:
              description=("Show free and total space for each disk and the health of the "
                           "storage where the operating system reports it."),
              category="storage", parameters=_no_args(), handler=_disk_handler(family),
-             summary=lambda _a: "disk space", timeout=20, output=2200,
+             summary=lambda _a: "disk space", timeout=20, output=4200,
              privacy="filesystem sizes; device names are not personal data",
              availability="df on Unix-like systems; Windows storage API",
              failure="Unavailable measurements are reported as unavailable."),
@@ -1778,7 +1786,7 @@ def _specs(family: str) -> list:
                  "check_storage_health", family,
                  lambda: collect_storage_health(family),
                  lambda data: _storage_summary(data)),
-             summary=lambda _a: "storage health", timeout=35, output=3200,
+             summary=lambda _a: "storage health", timeout=35, output=5200,
              privacy="mount and device names; no file contents",
              availability="df and optional smartctl; Windows disk health",
              failure="SMART is best-effort; missing utilities or privileges are reported."),
@@ -1789,8 +1797,12 @@ def _specs(family: str) -> list:
              category="network", parameters=_network_layers_args(),
              handler=_structured_handler(
                  "check_network_layers", family,
-                 lambda: collect_network_layers(family),
-                 lambda data: _network_summary(data)),
+                 lambda args: collect_network_layers(
+                     family,
+                     probe_external=bool(args.get("probe_external", True)),
+                     probe_dns=True,
+                     ping_gateway=bool(args.get("ping_gateway", True))),
+                 lambda data: _network_summary(data), wants_args=True),
              summary=lambda _a: "layered network diagnostics", timeout=25, output=3600,
              privacy="app-selected destinations only; addresses sanitized",
              availability="OS network tools and standard-library sockets",
@@ -1955,6 +1967,8 @@ def registry_metadata(tools: Optional[list] = None) -> list:
     for tool in tools:
         result.append({
             "name": tool.name,
+            "description": tool.description,
+            "arguments": tool.parameters,
             "category": tool.category,
             "supported_os": list(tool.supported_os),
             "permission": tool.tier,

@@ -12,16 +12,20 @@ Nothing the user types is sent anywhere. Apart from the model download and the
 profiler's optional reachability probe, the only outbound calls are the three
 small connection/DNS tests in the `check_network` tool; no data is sent.
 
-> Status: Phase 1 technical hardening complete (2026-12-04). Automated tests
-> pass on Ubuntu 24.04.4 with Python 3.12.3 and Ollama 0.32.14. Real Linux
-> smoke runs covered a plain chat, one read-only tool call and `--unload`.
-> Real Windows, macOS, AMD/Intel GPU and Python 3.13/3.14/3.15 validation is
-> **not tested** and is listed with exact commands in
-> [docs/PHASE1_VALIDATION.md](docs/PHASE1_VALIDATION.md). See
+> Status: Phase 2 complete (2026-12-04). Automated tests pass on Ubuntu
+> 24.04.4 with Python 3.12.3 and Ollama 0.32.14. Real Linux runs covered the
+> Phase 2 diagnostics, employee and unauthorized-technician modes, structured
+> report generation and saving, a redacted support-bundle export, and a real
+> approved `clear_temp_files` change with independent `VERIFIED_SUCCESS`
+> verification. Real Windows 11, macOS, AMD/Intel GPU and Python
+> 3.13/3.14/3.15 validation is **not tested** and is listed with exact commands
+> in [docs/PHASE2_VALIDATION.md](docs/PHASE2_VALIDATION.md). See
 > [Status and limitations](#status-and-limitations).
 >
-> For a plain-language explanation of every feature, check, failure path and
-> model-selection rule, read [explanation.md](explanation.md).
+> Phase 1 history and its validation matrix remain in
+> [docs/PHASE1_VALIDATION.md](docs/PHASE1_VALIDATION.md). For a plain-language
+> explanation of every feature, check, failure path and model-selection rule,
+> read [explanation.md](explanation.md).
 
 ---
 
@@ -116,7 +120,15 @@ pcaid --show-tool-output "why is it slow?" # print the raw check output
 pcaid --allow-changes "disk is full"       # offer changes, each still needs approval
 pcaid --unload "check my network"          # free the model from memory afterwards
 pcaid --explain "wifi drops"               # show the full selection reasoning
+pcaid --mode technician "printer offline"  # detailed read-only view (policy required for changes)
+pcaid export-report --list                 # list saved diagnostic reports
+pcaid export-report --out ~/pcaid-support.zip  # redacted bundle after a preview
 ```
+
+Phase 2 adds `--mode technician`. A flag alone never authorizes a technician to
+change the PC: pcaid requires a protected administrator policy file. Without
+that policy the session still gets detailed read-only diagnostics, but all
+modifying tools are disabled.
 
 `--model TAG` accepts any tag Ollama already knows. If the tag is not one of the
 four tiers in `models.json`, pcaid builds a best-effort estimate from Ollama's
@@ -149,6 +161,13 @@ fit. The real Linux smoke runs used `--model qwen3:8b` this way.
 | `--plain` | no colours |
 | `--explain` | show all model-selection reasons |
 | `--no-network` | skip the internet probe while profiling |
+| `--mode employee\|technician` | employee mode (default) or detailed technician mode |
+| `--technician-policy PATH` | use a protected technician policy at a non-default path (enterprise/testing) |
+
+`pcaid export-report [REPORT]` is a separate subcommand. It loads a saved report
+(or the most recent one), shows a redaction preview, and writes a local zip only
+after explicit consent. `--list`, `--out PATH`, `--mode`, `--report-dir`,
+`--yes`, `--overwrite` and `--plain` are supported. Nothing is uploaded.
 
 ### Inside the chat
 
@@ -160,6 +179,11 @@ fit. The real Linux smoke runs used `--model qwen3:8b` this way.
 | `/system` | show the instructions and PC facts sent to the model |
 | `/log` | show the log file path |
 | `/reset` | forget the conversation, keep the PC facts and the problem |
+| `/report` | show the structured diagnostic report |
+| `/report technician` | show the detailed technician rendering |
+| `/report save` | save the report under `~/.pcaid/reports` with owner-only permissions |
+| `/export-report [PATH]` | preview redaction, then write a local support bundle after approval |
+| `/mode` | show the active mode, authorization result and whether modifications are enabled |
 | `/exit` | quit |
 
 `Ctrl+C` at the prompt quits. `Ctrl+C` while the model is answering stops that
@@ -174,15 +198,34 @@ arguments.
 
 ### Read-only checks (run automatically)
 
+**Employee mode (default) gets the basic set:**
+
 | Tool | Reports |
 |---|---|
-| `check_disk_space` | free/total space per disk |
+| `check_disk_space` | free/total space per disk, plus best-effort disk health |
 | `check_memory_and_programs` | RAM, CPU load (Linux/macOS), top programs by memory |
 | `check_startup_programs` | programs that start at login |
 | `check_recent_errors(hours)` | up to 25 recent error log lines (1-72 hours) |
 | `check_network` | connect by address, DNS lookup, connect by name, proxy yes/no, verdict |
 | `check_uptime_and_reboot` | time since restart, restart pending |
+| `check_cpu_performance` | short CPU sample, load average, top CPU programs |
+| `check_battery_power` | battery presence, charge, power source and health |
+| `check_printer_status` | printers, default printer, service state, queued jobs |
 | `ask_user(question, options)` | a 2-4 option question the user answers in the terminal |
+
+**Technician mode adds detailed read-only checks:**
+
+| Tool | Reports |
+|---|---|
+| `check_storage_health` | filesystems, inodes, read-only mounts, SMART/Windows disk health |
+| `check_network_layers` | adapters, IP configuration, gateway, DNS, external reachability, proxy/restricted-network indications |
+| `check_system_services` | failed systemd units, selected services, stopped automatic services |
+| `check_thermal_status` | temperatures, fans and throttling where the OS exposes them |
+
+Every tool has central registry metadata: name, description, category,
+supported systems, permission class, argument schema, timeout, output limit,
+privacy classification, availability and failure behaviour. Missing
+measurements are reported as unavailable, never as zero.
 
 ### Changes (each one needs a yes)
 
@@ -198,6 +241,37 @@ offered with `--allow-changes`, and `--no-changes` always wins. Destructive
 actions (formatting disks, deleting system files, editing the registry) are not
 implemented at all and are marked `blocked` in the permission layer.
 
+### Post-fix verification
+
+A successful change is not the same as a fixed problem. Each change tool has an
+application-controlled verification mapping, so the model cannot choose what
+counts as success:
+
+| Change | Independent read-only probe |
+|---|---|
+| `flush_dns_cache` | resolve a fixed application-chosen name before and after |
+| `clear_temp_files` | free space on the temp filesystem before and after |
+| `restart_print_spooler` | print-service state and bounded printer count before and after |
+
+Verification never modifies anything and never retries the action. Results use
+`VERIFIED_SUCCESS`, `VERIFIED_FAILURE`, `PARTIAL_SUCCESS`, `INCONCLUSIVE`,
+`NOT_AVAILABLE` or `SKIPPED`. Execution status and verification status are kept
+separate in the report.
+
+### Reports and support bundles
+
+Every session builds a structured report with schema version `1.0`: metadata,
+problem, checks, findings, assessment, recommendations, actions, verification
+and a final outcome. Measured evidence is kept separate from the model's
+interpretation. If the model's optional structured answer is invalid, the
+deterministic application report is kept.
+
+Employee and technician renderings use the same report object. `/report save`
+stores it under `~/.pcaid/reports` with `0600` files in a `0700` folder.
+`/export-report` and `pcaid export-report` build a local support bundle with a
+manifest, SHA-256 hashes, a redaction preview and an explicit consent step. The
+archive uses fixed file names and owner-only permissions, and is never uploaded.
+
 Permission classes belong to the application, not to the model tier. All four
 tiers get the same treatment. There is a fourth class, `privileged`, for steps
 that need administrator/root rights: pcaid refuses those and never calls
@@ -212,8 +286,10 @@ run manually if they understand it.
 - A tool failure becomes an `Error: ...` result for the model; it never crashes
   the chat.
 - Results are sanitized (host name, user name, home folder, Windows/macOS/UNC
-  paths, IPv4/IPv6, MAC, e-mail and obvious secrets removed) and capped at
-  1,500 characters. Structured results are sanitized recursively.
+  paths, IPv4/IPv6, MAC, e-mail and obvious secrets removed). The default cap is
+  1,500 characters; a registry tool may declare a larger per-tool limit, but no
+  result can exceed the hard 6,000-character limit. Structured results are
+  sanitized recursively.
 - Tool output is data, not instructions. The system prompt says so explicitly.
 - At most 6 tool calls per question; then the tool list is withheld so the model
   must answer.
@@ -233,8 +309,17 @@ run manually if they understand it.
   in full; long fields are truncated. Log files are created with owner-only
   permissions (`0600`) in an owner-only folder (`0700`), and old pcaid session
   logs are removed after 30 days by default (`--log-retention-days`).
-- The only outbound connections are in `check_network`: TCP to `1.1.1.1:443`,
-  DNS for `example.com`, and TCP to `example.com:443`. No payload is sent.
+- The only outbound connections are in `check_network` and
+  `check_network_layers`: TCP to `1.1.1.1:443`, DNS for `example.com`, and TCP
+  to `example.com:443`. No payload is sent.
+- Reports and support bundles are local files. Reports are saved with `0600`
+  files in a `0700` folder. Bundles use fixed file names, owner-only permissions
+  and a manifest of SHA-256 hashes, and are written only after a redaction
+  preview and explicit consent. pcaid never uploads them.
+- Technician authorization is read from a protected administrator-controlled
+  policy file (`/etc/pcaid/technician-policy.json` or
+  `%PROGRAMDATA%\pcaid\technician-policy.json`). A CLI flag or user name alone
+  never authorizes modifications.
 
 ---
 
@@ -268,6 +353,15 @@ profile the PC  ->  pick a model  ->  ensure it is downloaded  ->  load it
 - **Optional unload:** `--unload` frees the model from memory on exit. It is
   skipped if another live pcaid session is using the same model, because Ollama
   serves one copy to every client.
+- **Reports:** every tool result keeps its sanitized structured evidence. After
+  a question, the application builds the report from those measurements, adds
+  deterministic findings, validates any optional model JSON, and keeps the
+  model's prose as interpretation only. `/report` renders it; `/report save`
+  stores it locally.
+- **Verification:** for a mapped change, the toolbox measures the relevant
+  condition before approval and again after execution. The comparison is done
+  by the application, not the model. Verification never modifies anything and
+  never retries the action.
 - **Logs:** each session writes `session-<date>-<time>.log` (readable) and
   `.jsonl` (machine-readable) to `~/.pcaid/logs`, with owner-only permissions
   and a default 30-day retention.
@@ -282,7 +376,7 @@ python -m unittest discover -s tests -v
 
 The suite uses a fake Ollama server, canned command output, and temporary
 folders. It does not need Ollama, a model, or internet. It currently has
-**272 tests** and runs in about four seconds.
+**343 tests** and runs in about four seconds.
 
 What is covered:
 
@@ -292,10 +386,23 @@ What is covered:
   compatibility, `tool_name` contract, privacy guards,
 - session: history, whole-turn trimming, original-problem note, tool loop,
   tool limit, invalid arguments, oversized tool results, `ask_user`,
-- toolbox: schema validation, structured sanitization, output cap, error
-  containment, permission gate,
+- toolbox: schema validation, structured sanitization, per-tool output cap,
+  registry timeouts, evidence capture, verification hook, error containment,
+  permission gate,
 - checks: `df`, `ps`, `tasklist`, memory, startup entries, error log, network,
   uptime, `ask_user`, no-shell execution,
+- Phase 2 diagnostics: CPU, storage, layered network, services, battery,
+  thermal and printer parsers/collectors, registry metadata, employee versus
+  technician tool sets, honest unavailable measurements,
+- reports: schema `1.0`, deterministic findings, model-answer validation and
+  fallback, evidence/finding reference checks, employee and technician
+  renderings, resolved/partially-resolved/not-resolved outcomes,
+- verification: fixed probe mapping, before/after comparisons, all six
+  statuses, execution-failure skipping, no callables in metadata,
+- support bundles: consent gate, redaction preview, manifest and SHA-256
+  hashes, fixed archive names, owner-only permissions,
+- modes: employee default, protected policy validation, fail-closed technician
+  authorization, read-only unauthorized technician, prompt notes,
 - actions: DNS flush, TOCTOU-safe temp cleanup in a temp folder, print service,
   previews, symlink and temp-root protection,
 - permissions: read-only default, approval, privileged refusal, blocked,
@@ -361,25 +468,43 @@ the transcripts; the checks are a first filter, not a grade.
   from this workspace. Those runs predate the Phase 1 lifecycle change: the
   current build never deletes a cached model and only unloads with `--unload`.
 
-**Phase 1 validation status:**
+**Phase 2 validation status:**
 
-- Automated: **all tests pass** on Ubuntu 24.04.4 with Python 3.12.3. See
-  [docs/PHASE1_VALIDATION.md](docs/PHASE1_VALIDATION.md) for the exact count
-  and commands.
+- Automated: **343 tests pass** on Ubuntu 24.04.4 with Python 3.12.3. See
+  [docs/PHASE2_VALIDATION.md](docs/PHASE2_VALIDATION.md) for the exact count,
+  commands and matrix.
+- Real Linux diagnostics: all 13 Phase 2 diagnostic tools ran through the real
+  toolbox. CPU, storage, layered network, services, thermal and printer checks
+  returned real measurements; the desktop correctly reported
+  `not_applicable` for battery. The resulting report validated with no schema
+  errors and rendered in both employee and technician form.
+- Real modes: employee mode worked, and `--mode technician` without a policy
+  produced detailed read-only diagnostics with modifications disabled.
+- Real report and bundle: `/report save` wrote an owner-only report; an
+  interactive `/export-report` preview cancelled without consent, and a
+  confirmed `export-report` wrote a `0600` bundle with a valid manifest and
+  SHA-256 hashes.
+- Real approved change and verification: `clear_temp_files` deleted two
+  controlled 1 MiB temp files and independent before/after measurement reported
+  `VERIFIED_SUCCESS` with a 2 MiB free-space increase.
 - Python 3.13, 3.14 and 3.15 were **not available locally** and are **not
   tested**.
 - Real Windows 11, macOS, AMD and Intel GPU validation is **not tested /
   blocked** in this environment. The exact commands to run it are in
-  `docs/PHASE1_VALIDATION.md`.
-- Real model download **was tested** (`qwen3.5:9b`, 6.6 GB). Real load, chat,
-  one read-only tool call and `--unload` were tested on the healthy GPU 0. The
-  default all-GPU path currently fails because of the faulty second card
-  (section 2.2 of the validation file).
+  `docs/PHASE2_VALIDATION.md`.
+- Real `flush_dns_cache` verification and the protected technician policy on a
+  real OS install were **not run**. `restart_print_spooler` remains
+  `privileged` and is refused by design; its verification comparison is
+  unit-tested only.
 
 **Still waiting for a real-world check:**
 
 - Windows and macOS. Their command output parsers are tested with canned data,
   but they need a real Windows 11 laptop and a Mac.
+- The protected technician policy (`/etc/pcaid/technician-policy.json` or
+  `%PROGRAMDATA%\pcaid\technician-policy.json`) on a real administrator-managed
+  machine, including the negative ownership/permission cases.
+- Real `flush_dns_cache` and print-service verification on a disposable machine.
 - Tool-calling quality of the 2B and 0.8B tiers, and whether `ask_user` is used
   well in a real conversation.
 - Real model download/unload behavior on Windows and macOS.
@@ -400,6 +525,23 @@ the transcripts; the checks are a first filter, not a grade.
   is slow and limited to 6 hours.
 - A busy PC gets a smaller model, because selection uses available RAM.
 - `check_startup_programs` on macOS lists launch agents/daemons, not login items.
+- Phase 2 Windows and macOS collectors are canned-output tested only. SMART,
+  thermal, fan, battery and service data vary by hardware and privilege; missing
+  data is reported as unavailable, not healthy.
+- `restart_print_spooler` is `privileged`, so pcaid refuses to run it and the
+  user must perform it manually. Its verification mapping exists and is tested,
+  but it cannot execute inside an unprivileged pcaid session.
+- The protected technician policy is fail-closed. If ownership, permissions,
+  schema or group membership cannot be verified, technician mode stays
+  read-only and modifying tools are disabled. A real administrator-installed
+  policy was not tested on this host.
+- Reports are snapshots from a short, bounded collection window. A verified
+  action proves that the action changed the measured condition; it does not by
+  itself prove that the original problem is fixed.
+- Support-bundle redaction is a safety net, not a guarantee. Always review the
+  preview before approving an export, and keep the resulting file private.
+- `check_network_layers` uses fixed, application-chosen probes only. It does not
+  scan ports, hosts or the local network.
 - Tool output can contain text that tries to steer the model (prompt injection).
   All tools are read-only or user-approved, which limits the damage, but this
   needs care before adding more change tools.
@@ -427,25 +569,31 @@ PROJECT.md              design, decisions, status and log
 README.md               quick start
 explanation.md          plain-language guide to every feature and check
 docs/PHASE1_VALIDATION.md  Phase 1 test matrix and hardware-validation commands
+docs/PHASE2_VALIDATION.md  Phase 2 diagnostics, reports, modes and verification
 pyproject.toml          optional pip install
 pcaid/
   __main__.py           python -m pcaid
-  chat.py               setup + terminal chat loop
+  chat.py               setup + terminal chat loop, report/export commands
   profiler.py           hardware/software profile
   selector.py           model choice and memory estimate
   models.json           model tiers and estimator metadata
   ollama_client.py      local Ollama API (chat, tools, pull, unload, compatibility)
-  prompts.py            system prompt variants
-  session.py            history, context budget, tool loop
-  toolbox.py            tool specs, validation, sanitizing, output cap
-  checks.py             read-only checks + ask_user
+  prompts.py            employee/technician system prompt variants
+  session.py            history, context budget, tool loop, evidence retention
+  toolbox.py            tool specs, validation, registry metadata, evidence, verification hook
+  diagnostics.py        Phase 2 read-only collectors and central registry
+  checks.py             Phase 1 read-only checks + ask_user
+  reports.py            structured report schema, findings, renderers
+  verification.py       fixed before/after probes and status comparison
+  support_bundle.py     redacted support-bundle preview and export
+  modes.py              employee/technician authorization and policy validation
   actions.py            permission-gated changes
   permissions.py        read-only / approval / privileged / blocked policy
   runtime.py            persistent cache, unload policy, locked session registry
   logbook.py            readable + JSONL session log, permissions and retention
   privacy.py            sanitize personal data and secrets
   ui.py                 plain terminal menu/confirm helpers
-tests/                  272 tests + fake Ollama
+tests/                  343 tests + fake Ollama
 evals/                  realistic issues + runner
 install/                Linux/macOS and Windows installers
 ```

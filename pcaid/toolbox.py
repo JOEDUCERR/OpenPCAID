@@ -31,6 +31,7 @@ from .permissions import (APPROVAL_REQUIRED, READ_ONLY, ChangePreview,
 from .privacy import redact_value, sanitize, sanitize_structured
 
 MAX_OUTPUT_CHARS = 1500
+HARD_OUTPUT_LIMIT = 6000
 
 
 class ToolArgumentError(ValueError):
@@ -42,13 +43,28 @@ class Tool:
     name: str
     description: str
     parameters: dict
-    handler: Callable[[dict, "ToolContext"], str]
+    handler: Callable[[dict, "ToolContext"], object]
     tier: str = READ_ONLY
     summary: Optional[Callable[[dict], str]] = None
     preview: Optional[Callable[[dict], ChangePreview]] = None
     # Small tiers may be given fewer tools; hidden tools stay out of the spec
     # list but can still be explained in the prompt.
     hidden: bool = False
+    # Central registry metadata. Phase 1 tools keep their old behaviour: the
+    # defaults below describe a read-only check with the global output cap and
+    # no separate timeout. New diagnostics set these explicitly.
+    category: str = "general"
+    supported_os: tuple = ("Linux", "Darwin", "Windows")
+    timeout_seconds: Optional[float] = None
+    output_limit: Optional[int] = None
+    privacy: str = "standard"
+    availability: str = ""
+    failure_behavior: str = ""
+    detail_level: str = "basic"
+    interactive: bool = False
+    # Read-only verification key used after an approved change. The mapping is
+    # application-controlled (verification.py); the model never picks it.
+    verification: Optional[str] = None
 
 
 @dataclass
@@ -74,6 +90,14 @@ class ToolResult:
     declined: bool = False
     tier: str = READ_ONLY
     arguments: dict = field(default_factory=dict)
+    # Structured measurement (a dict) for the report engine. This is the same
+    # sanitized data the model sees, kept separately so evidence survives even
+    # when the model's answer is incomplete.
+    evidence: Optional[dict] = None
+    # Result of the application-controlled post-fix verification, if any.
+    verification: Optional[dict] = None
+    # Why the permission manager refused, when it did.
+    permission_reason: str = ""
 
     def error(self, message: str) -> "ToolResult":
         self.ok = False
@@ -228,6 +252,7 @@ class Toolbox:
         permissions: Optional[PermissionManager] = None,
         log=None,
         max_output_chars: int = MAX_OUTPUT_CHARS,
+        verifier=None,
     ):
         self.tools = {tool.name: tool for tool in tools}
         self.context = context
@@ -238,6 +263,7 @@ class Toolbox:
         )
         self.log = log
         self.max_output_chars = max_output_chars
+        self.verifier = verifier
 
     # -- specs --------------------------------------------------------------
 
@@ -272,12 +298,37 @@ class Toolbox:
             except Exception:
                 pass
 
-    def _cap(self, text: str) -> str:
+    def _cap(self, text: str, limit: Optional[int] = None) -> str:
         text = str(text)
-        if len(text) <= self.max_output_chars:
+        effective = int(limit) if limit else self.max_output_chars
+        # A per-tool limit may be larger than the old global default, but never
+        # unbounded: registry tools declare a small, auditable figure.
+        effective = max(1, min(effective, HARD_OUTPUT_LIMIT))
+        if len(text) <= effective:
             return text
-        kept = text[: self.max_output_chars].rstrip()
+        kept = text[:effective].rstrip()
         return kept + "\n[output cut off: too long. Ask a narrower question.]"
+
+    def _execute(self, tool: Tool, normalized: dict) -> object:
+        """Run a handler, enforcing its registry timeout when one is declared.
+
+        Threads cannot be killed, so a timeout only stops waiting; the handler
+        itself is required to use bounded subprocess calls. That is already the
+        rule in checks.py and diagnostics.py.
+        """
+        timeout = tool.timeout_seconds
+        if not timeout:
+            return tool.handler(normalized, self.context)
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        try:
+            future = executor.submit(tool.handler, normalized, self.context)
+            return future.result(timeout=float(timeout))
+        except concurrent.futures.TimeoutError as exc:
+            raise TimeoutError(
+                f"the check took longer than {int(float(timeout))} seconds and was stopped"
+            ) from exc
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     def run(self, name: str, arguments) -> ToolResult:
         tool = self.tools.get(name)
@@ -305,6 +356,7 @@ class Toolbox:
         decision = self.permissions.decide(name, tier, preview)
         if not decision.allowed:
             result.declined = tier == APPROVAL_REQUIRED
+            result.permission_reason = decision.reason
             message = decision.reason
             if tier == APPROVAL_REQUIRED:
                 message = (f"the user did not approve this change ({decision.reason}). "
@@ -320,18 +372,31 @@ class Toolbox:
         # rescans the filesystem here would open a time-of-check/time-of-use
         # gap between the preview and the change.
         self.context.approved_plan = getattr(preview, "plan", None) if preview else None
+        verification_before = None
+        if self.verifier is not None and tool.verification:
+            try:
+                verification_before = self.verifier.before(tool.verification, normalized,
+                                                           self.context)
+            except Exception as exc:
+                verification_before = {"status": "NOT_AVAILABLE",
+                                       "reason": sanitize(str(exc))}
         try:
-            output = tool.handler(normalized, self.context)
+            output = self._execute(tool, normalized)
             if output is None:
                 output = "(no output)"
             if isinstance(output, str):
                 text = output
+                structured = None
             else:
-                # A future tool may return a dict/list. Keep its shape but apply
-                # the same privacy rules before the model sees it.
-                text = json.dumps(sanitize_structured(output), ensure_ascii=False,
+                # A structured tool keeps its shape. It is sanitized before
+                # either the model or the report engine sees it.
+                structured = sanitize_structured(output)
+                if not isinstance(structured, dict):
+                    structured = {"value": structured}
+                text = json.dumps(structured, ensure_ascii=False,
                                   sort_keys=True, default=str)
-            result.content = self._cap(sanitize(text))
+            result.content = self._cap(sanitize(text), tool.output_limit)
+            result.evidence = structured if isinstance(structured, dict) else None
             result.ok = True
         except KeyboardInterrupt:
             raise
@@ -341,6 +406,16 @@ class Toolbox:
         finally:
             self.context.approved_plan = None
             result.seconds = time.monotonic() - started
+            if self.verifier is not None and tool.verification:
+                try:
+                    result.verification = self.verifier.after(
+                        tool.verification, normalized, self.context,
+                        ok=result.ok, before=verification_before)
+                except Exception as exc:
+                    result.verification = {
+                        "status": "INCONCLUSIVE",
+                        "reason": "verification could not run: " + sanitize(str(exc)),
+                    }
 
         self._log(
             "tool_done",

@@ -29,20 +29,26 @@ import sys
 import time
 from typing import Optional
 
+from . import __version__
 from .actions import build_action_tools
-from .checks import build_read_tools
+from .diagnostics import build_diagnostic_tools
 from .logbook import LogBook
+from .modes import EMPLOYEE, TECHNICIAN, resolve_mode
 from .ollama_client import DEFAULT_URL, ChatChunk, OllamaClient, OllamaError
 from .permissions import PermissionManager
 from .profiler import collect_profile, summarize
 from .prompts import build_system_prompt
+from .reports import (ReportBuilder, latest_report, load_report, render_employee,
+                       render_technician, save_report)
 from .runtime import Lifecycle
 from .selector import (assess_model, find_model, format_selection, load_models,
                        select_model, spec_from_ollama)
 from .session import (DEFAULT_MAX_TOOL_CALLS, DEFAULT_NUM_CTX, MessageTooLong,
                       Notice, Session, SessionStats, ToolDone, ToolStart)
+from .support_bundle import (ExportError, build_preview, export_support_bundle)
 from .toolbox import ToolContext, Toolbox
 from .ui import Console
+from .verification import VerificationRecorder
 
 HELP_TEXT = """\
 Commands:
@@ -52,6 +58,9 @@ Commands:
   /system   show the instructions and PC facts given to the model
   /log      show where this session is logged
   /reset    forget the conversation (keeps the PC facts and the original problem)
+  /report   show the diagnostic report (add "technician" for the detailed view, or "save" to store it)
+  /export-report [PATH]  export a redacted support bundle after a privacy preview
+  /mode     show the active mode and whether technician authorization was verified
   /exit     quit  (Ctrl+C at the prompt also quits; Ctrl+C during an answer stops it)"""
 
 
@@ -107,6 +116,10 @@ def _parse_args(argv: Optional[list] = None) -> argparse.Namespace:
                         help="show the full model-selection reasoning")
     parser.add_argument("--no-network", action="store_true",
                         help="skip the internet reachability probe when profiling")
+    parser.add_argument("--mode", choices=("employee", "technician"), default="employee",
+                        help="employee mode (default) or read-only/detailed technician mode")
+    parser.add_argument("--technician-policy", metavar="PATH",
+                        help="path to the protected technician policy (enterprise/testing only)")
     return parser.parse_args(argv)
 
 
@@ -268,6 +281,128 @@ def _os_facts(profile: dict):
 
 
 # ---------------------------------------------------------------------------
+# Reports and export
+# ---------------------------------------------------------------------------
+
+def _report_platform(profile: dict) -> dict:
+    """Bounded platform facts for a report. No host name, user or address."""
+    os_info = profile.get("os") or {}
+    cpu = profile.get("cpu") or {}
+    memory = profile.get("memory") or {}
+    gpus = []
+    for gpu in profile.get("gpus") or []:
+        if isinstance(gpu, dict):
+            gpus.append({"name": gpu.get("name"), "memory_gb": gpu.get("memory_gb")})
+    return {
+        "name": os_info.get("name"),
+        "version": os_info.get("version"),
+        "family": os_info.get("family"),
+        "arch": os_info.get("arch") or profile.get("arch"),
+        "environment": {
+            "cpu": cpu.get("model"),
+            "logical_cores": cpu.get("logical_cores"),
+            "memory_gb": memory.get("total_gb"),
+            "gpus": gpus,
+        },
+    }
+
+
+def _build_session_report(session: Session, authorization, profile: dict, tag: str) -> dict:
+    builder = ReportBuilder(
+        session.issue,
+        mode=authorization.mode,
+        platform_info=_report_platform(profile),
+        app_version=__version__,
+        model=tag,
+        model_id=tag,
+    )
+    for item in getattr(session, "evidence", []):
+        builder.add_result(item["result"], item.get("tool"))
+    report = builder.finalize(getattr(session, "last_answer", ""))
+    session.report = report
+    return report
+
+
+def _render_report(report: dict, mode: str) -> str:
+    return render_technician(report) if mode == "technician" else render_employee(report)
+
+
+def _export_report(report: dict, mode: str, console: Console,
+                   destination: Optional[str] = None, assume_yes: bool = False,
+                   overwrite: bool = False) -> Optional[str]:
+    try:
+        preview = build_preview(report, mode)
+    except ExportError as exc:
+        console.print(console.red(f"Cannot export: {exc}"))
+        return None
+    console.print(preview[0])
+    if not assume_yes and not console.confirm_export():
+        console.print("Export cancelled. Nothing was written.")
+        return None
+    try:
+        path = export_support_bundle(report, destination=destination, mode=mode,
+                                     consent=True, overwrite=overwrite, preview=preview)
+    except ExportError as exc:
+        console.print(console.red(f"Cannot export: {exc}"))
+        return None
+    except OSError as exc:
+        console.print(console.red(f"Cannot write the support bundle: {exc}"))
+        return None
+    console.print(console.green("Support bundle written to: " + path))
+    console.print(console.dim("Nothing was uploaded. Keep the file private; it is sanitized "
+                              "but still describes this PC."))
+    return path
+
+
+def export_report_main(argv: Optional[list] = None) -> int:
+    """`pcaid export-report` - export a saved report after a privacy preview."""
+    parser = argparse.ArgumentParser(
+        prog="pcaid export-report",
+        description="Export a redacted pcaid support bundle from a saved report.",
+    )
+    parser.add_argument("report", nargs="?", help="report JSON file (default: most recent saved report)")
+    parser.add_argument("--out", metavar="PATH", help="destination .zip (default: your home folder)")
+    parser.add_argument("--mode", choices=("employee", "technician"),
+                        help="export profile (default: the report's mode)")
+    parser.add_argument("--report-dir", metavar="DIR", help="folder containing saved reports")
+    parser.add_argument("--list", action="store_true", help="list saved reports and exit")
+    parser.add_argument("--yes", action="store_true", help="skip the interactive confirmation")
+    parser.add_argument("--overwrite", action="store_true", help="replace an existing bundle")
+    parser.add_argument("--plain", action="store_true", help="no colours")
+    args = parser.parse_args(argv)
+    console = Console(color=not args.plain)
+
+    if args.list:
+        from pathlib import Path
+        folder = Path(args.report_dir).expanduser() if args.report_dir else \
+            Path.home() / ".pcaid" / "reports"
+        files = sorted(folder.glob("report-*.json")) if folder.is_dir() else []
+        if not files:
+            console.print("No saved reports were found.")
+            return 1
+        for path in files:
+            console.print(str(path))
+        return 0
+
+    path = args.report or latest_report(args.report_dir)
+    if not path:
+        console.print(console.red("No saved report was found. Run a session and use "
+                                  "/report save first, or pass a report file."))
+        return 1
+    try:
+        report = load_report(path)
+    except (OSError, ValueError) as exc:
+        console.print(console.red(f"Cannot read the report: {exc}"))
+        return 1
+    mode = args.mode or report.get("mode") or "employee"
+    if mode not in ("employee", "technician"):
+        mode = "employee"
+    result = _export_report(report, mode, console, destination=args.out,
+                            assume_yes=args.yes, overwrite=args.overwrite)
+    return 0 if result else 1
+
+
+# ---------------------------------------------------------------------------
 # Printing an answer
 # ---------------------------------------------------------------------------
 
@@ -352,7 +487,7 @@ def _print_answer(session: Session, text: str, console: Console,
 # ---------------------------------------------------------------------------
 
 def _show_info(session: Session, client: OllamaClient, toolbox, console: Console,
-               logbook: LogBook, changes: bool) -> None:
+               logbook: LogBook, changes: bool, authorization=None) -> None:
     try:
         loaded = client.running_context(session.model)
     except OllamaError:
@@ -366,19 +501,70 @@ def _show_info(session: Session, client: OllamaClient, toolbox, console: Console
                                       f"{session.dropped_messages} messages dropped")
     console.line("Thinking:", thinking)
     console.line("Tools:", ", ".join(toolbox.names()) if toolbox else "off")
+    if authorization is not None:
+        console.line("Mode:", authorization.mode +
+                     (" (technician authorization verified)" if
+                      authorization.technician_authorized else
+                      " (technician authorization not verified; read-only)" if
+                      authorization.mode == "technician" else ""))
     console.line("Changes:", "allowed with approval" if changes else "read-only")
+    console.line("Report:", "ready (/report to view)" if getattr(session, "report", None)
+                 else "not built yet")
     console.line("Log:", str(logbook.path) if logbook.path else "not saved")
 
 
 def _handle_command(command: str, session: Session, client: OllamaClient, toolbox,
-                    console: Console, logbook: LogBook, changes: bool) -> bool:
-    name = command.split()[0].lower()
+                    console: Console, logbook: LogBook, changes: bool,
+                    authorization=None, profile=None, tag: str = "") -> bool:
+    parts = command.split()
+    name = parts[0].lower()
     if name in ("/exit", "/quit"):
         return True
     if name == "/help":
         console.print(HELP_TEXT)
     elif name == "/info":
-        _show_info(session, client, toolbox, console, logbook, changes)
+        _show_info(session, client, toolbox, console, logbook, changes, authorization)
+    elif name == "/report":
+        if authorization is None or profile is None:
+            console.print("The report is not available in this session.")
+            return False
+        report = getattr(session, "report", None) or _build_session_report(
+            session, authorization, profile, tag)
+        choice = parts[1].lower() if len(parts) > 1 else ""
+        if choice == "save":
+            try:
+                path = save_report(report)
+                console.print("Report saved to: " + path)
+                console.print(console.dim("Stored locally with owner-only permissions. "
+                                          "It is not uploaded or written to the session log."))
+            except (OSError, ValueError) as exc:
+                console.print(console.red("Could not save the report: " + str(exc)))
+            return False
+        view = "technician" if choice == "technician" else authorization.mode
+        console.print(_render_report(report, view))
+    elif name == "/export-report":
+        if authorization is None or profile is None:
+            console.print("The report is not available in this session.")
+            return False
+        report = getattr(session, "report", None) or _build_session_report(
+            session, authorization, profile, tag)
+        destination = command[len(parts[0]):].strip() or None
+        _export_report(report, authorization.mode, console, destination=destination)
+    elif name == "/mode":
+        if authorization is None:
+            console.print("Mode information is not available.")
+        else:
+            console.print(f"Mode: {authorization.mode}")
+            if authorization.mode == "technician":
+                console.print("Technician authorization: " +
+                              ("verified" if authorization.technician_authorized
+                               else "NOT verified (read-only technician view)"))
+                console.print("Reason: " + authorization.reason)
+                if authorization.policy_path:
+                    console.print("Policy: " + authorization.policy_path)
+            console.print("Modifying operations: " +
+                          ("allowed with approval" if changes else "disabled"))
+            console.print("OS privileges: unchanged; pcaid never elevates.")
     elif name == "/tools":
         if toolbox is None:
             console.print("Tools are off (--no-tools, or the model does not support them).")
@@ -401,7 +587,9 @@ def _handle_command(command: str, session: Session, client: OllamaClient, toolbo
 
 def _chat_loop(session: Session, client: OllamaClient, toolbox, console: Console,
                logbook: LogBook, changes: bool, show_stats: bool,
-               show_tool_output: bool) -> None:
+               show_tool_output: bool, authorization=None, profile=None,
+               tag: str = "") -> None:
+    announced = bool(getattr(session, "report", None))
     while True:
         try:
             text = input("\n" + console.bold("you> ")).strip()
@@ -411,11 +599,19 @@ def _chat_loop(session: Session, client: OllamaClient, toolbox, console: Console
         if not text:
             continue
         if text.startswith("/"):
-            if _handle_command(text, session, client, toolbox, console, logbook, changes):
+            if _handle_command(text, session, client, toolbox, console, logbook, changes,
+                               authorization, profile, tag):
                 return
             continue
         logbook.event("question", characters=len(text))
         _print_answer(session, text, console, show_stats, show_tool_output)
+        if authorization is not None and profile is not None:
+            report = _build_session_report(session, authorization, profile, tag)
+            if not announced:
+                console.print(console.dim(
+                    "Diagnostic report ready: /report to view, /report technician for detail, "
+                    "/report save to store, /export-report to create a support bundle."))
+                announced = True
 
 
 # ---------------------------------------------------------------------------
@@ -423,7 +619,10 @@ def _chat_loop(session: Session, client: OllamaClient, toolbox, console: Console
 # ---------------------------------------------------------------------------
 
 def main(argv: Optional[list] = None) -> int:
-    args = _parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "export-report":
+        return export_report_main(raw_argv[1:])
+    args = _parse_args(raw_argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")  # never crash on an odd console character
     console = Console(color=not args.plain)
@@ -443,10 +642,25 @@ def main(argv: Optional[list] = None) -> int:
                 "sanitized, but can still contain private details; do not paste them into "
                 "a public issue."))
 
+        authorization = resolve_mode(args.mode, args.technician_policy)
+        if authorization.mode == "technician":
+            if authorization.technician_authorized:
+                console.print(console.dim("Mode: IT technician (authorization verified)."))
+            else:
+                console.print(console.yellow(
+                    "Technician view requested, but authorization could not be verified "
+                    f"({authorization.reason}). Detailed read-only diagnostics are available; "
+                    "modifying operations are disabled."))
+        else:
+            console.print(console.dim("Mode: Employee."))
+
         console.print("\nChecking this PC...")
         profile = collect_profile(check_network=not args.no_network)
         pc_summary = summarize(profile)
         logbook.event("profile", summary=pc_summary)
+        logbook.event("mode", mode=authorization.mode,
+                      technician_authorized=authorization.technician_authorized,
+                      reason=authorization.reason)
 
         tag, spec = _pick_model(args, profile, console)
         if tag is None:
@@ -540,13 +754,19 @@ def main(argv: Optional[list] = None) -> int:
                 console.print(console.yellow(
                     "This model does not report tool support, so the chat will only give advice."))
         # Permissions belong to the application, never to the model tier.
-        # Read-only is the default; --no-changes always wins.
-        changes_allowed = bool(tools_on and args.allow_changes and not args.no_changes)
+        # Read-only is the default; --no-changes always wins. Technician mode
+        # without verified authorization cannot enable modifications.
+        requested_changes = bool(tools_on and args.allow_changes and not args.no_changes)
+        changes_allowed = bool(requested_changes and authorization.allow_modifications)
+        if requested_changes and not authorization.allow_modifications:
+            console.print(console.yellow(
+                "Changes were requested, but this technician session is not authorized "
+                "for modifications. The session stays read-only."))
 
         family = (profile.get("os") or {}).get("family")
         toolbox = None
         if tools_on:
-            tools = build_read_tools(family)
+            tools = build_diagnostic_tools(family, mode=authorization.mode)
             if changes_allowed:
                 tools += build_action_tools(family)
             permissions = PermissionManager(
@@ -559,7 +779,8 @@ def main(argv: Optional[list] = None) -> int:
                 asker=console.ask_menu,
                 allow_changes=changes_allowed,
             )
-            toolbox = Toolbox(tools, context, permissions=permissions, log=logbook)
+            toolbox = Toolbox(tools, context, permissions=permissions, log=logbook,
+                              verifier=VerificationRecorder(family or ""))
 
         variant = "plain"
         if tools_on:
@@ -570,6 +791,8 @@ def main(argv: Optional[list] = None) -> int:
             variant=variant,
             allow_changes=changes_allowed,
             max_tool_calls=args.max_tools,
+            mode=authorization.mode,
+            technician_authorized=authorization.technician_authorized,
         )
 
         # Load the model now and say so: on a slow disk this takes a minute or
@@ -604,12 +827,18 @@ def main(argv: Optional[list] = None) -> int:
             max_tool_calls=args.max_tools,
         )
         logbook.event("session_start", model=tag, tools=bool(toolbox),
-                      changes=changes_allowed, downloaded=downloaded)
+                      changes=changes_allowed, downloaded=downloaded,
+                      mode=authorization.mode)
 
         print("\n" + console.bold("you> ") + issue)
         _print_answer(session, issue, console, not args.no_stats, args.show_tool_output)
+        _build_session_report(session, authorization, profile, tag)
+        console.print(console.dim(
+            "Diagnostic report ready: /report to view, /report technician for detail, "
+            "/report save to store, /export-report to create a support bundle."))
         _chat_loop(session, client, toolbox, console, logbook, changes_allowed,
-                   not args.no_stats, args.show_tool_output)
+                   not args.no_stats, args.show_tool_output,
+                   authorization=authorization, profile=profile, tag=tag)
         return 0
     except KeyboardInterrupt:
         console.print("\nInterrupted.")

@@ -444,6 +444,11 @@ def build_action_tools(family: Optional[str] = None) -> list:
             tier=APPROVAL_REQUIRED,
             preview=lambda _args: _flush_dns_preview(family),
             summary=lambda _args: "clearing the DNS cache",
+            category="network",
+            privacy="no payload; only cache state",
+            availability="the operating system DNS cache service",
+            failure_behavior="A missing cache service is explained; nothing is retried.",
+            verification="flush_dns_cache",
         ),
         Tool(
             name="clear_temp_files",
@@ -462,6 +467,11 @@ def build_action_tools(family: Optional[str] = None) -> list:
             preview=_clear_temp_preview,
             summary=lambda args: (f"clearing temp files older than "
                                   f"{args.get('days', 7)} days"),
+            category="storage",
+            privacy="file names are never returned; only counts and sizes",
+            availability="the user temporary folder",
+            failure_behavior="Files in use are skipped; partial results are reported.",
+            verification="clear_temp_files",
         ),
         Tool(
             name="restart_print_spooler",
@@ -473,5 +483,10 @@ def build_action_tools(family: Optional[str] = None) -> list:
             tier=PRIVILEGED,
             preview=lambda _args: _restart_spooler_preview(family),
             summary=lambda _args: "restarting the print service",
+            category="printer",
+            privacy="service state only; no document contents",
+            availability="the operating system print service",
+            failure_behavior="Privilege failures are reported; pcaid never elevates.",
+            verification="restart_print_spooler",
         ),
     ]

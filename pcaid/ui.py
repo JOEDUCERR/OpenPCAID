@@ -119,3 +119,12 @@ class Console:
             print()
             return False
         return answer in ("y", "yes")
+
+    def confirm_export(self) -> bool:
+        """Consent for a support-bundle export. The preview already asked the question."""
+        try:
+            answer = input("").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return False
+        return answer in ("y", "yes")
