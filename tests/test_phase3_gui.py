@@ -1,0 +1,129 @@
+"""Optional desktop-interface tests.
+
+They are skipped when PySide6 is not installed. In CI the GUI extra is installed
+and the tests run with Qt's offscreen platform, so no display or window manager
+is required.
+"""
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from pcaid import gui
+from pcaid.history import HistoryStore
+from pcaid.reports import ReportBuilder, save_report
+
+
+def sample_report():
+    return ReportBuilder("The computer is slow", mode="employee",
+                         platform_info={"name": "Linux", "version": "24.04"},
+                         app_version="0.6.0", model="qwen3.5:4b").finalize(
+                             "A bounded answer.")
+
+
+@unittest.skipUnless(gui.QT_AVAILABLE, "PySide6 is not installed")
+class DesktopTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_main_window_constructs_and_navigates(self):
+        from pcaid.gui import MainWindow
+        window = MainWindow()
+        try:
+            self.assertEqual(window.stack.count(), 6)
+            for page in ("home", "history", "models", "settings", "reports",
+                         "diagnosis"):
+                window.navigate(page)
+                self.app.processEvents()
+        finally:
+            window.close()
+            self.app.processEvents()
+
+    def test_report_panel_renders_both_views_without_diagnostics(self):
+        from pcaid.gui import ReportPanel
+        panel = ReportPanel()
+        report = sample_report()
+        panel.set_report(report)
+        self.assertIn("pcaid diagnostic report", panel.employee.toPlainText().lower())
+        self.assertIn("technician", panel.technician.toPlainText().lower())
+        self.assertEqual(panel.findings.rowCount(), len(report["findings"]))
+
+    def test_history_page_refreshes_a_temp_store(self):
+        from pcaid.gui import HistoryPage
+        with tempfile.TemporaryDirectory() as folder:
+            save_report(sample_report(), directory=folder)
+            store = HistoryStore(Path(folder))
+            page = HistoryPage(store)
+            page.refresh()
+            self.assertEqual(page.table.rowCount(), 1)
+            page.table.selectRow(0)
+            self.app.processEvents()
+            self.assertTrue(page.open_button.isEnabled())
+            page.open_report(store.entries()[0].report_id)
+            self.assertIn("slow", page.detail.title.text().lower())
+
+    def test_models_page_blocks_installation_when_policy_forbids_it(self):
+        from pcaid.gui import ModelsPage
+        page = ModelsPage()
+        page.set_status({
+            "managed": True, "catalog_verified": True,
+            "catalog_version": "2026.12.01", "source": "Organization-managed",
+            "endpoint_installation_allowed": False,
+            "preinstallation_required": True,
+            "models": [{
+                "id": "qwen-small", "display_name": "Qwen 2B",
+                "tag": "qwen3.5:2b", "status": "available",
+                "reason": "approved and not installed", "license": "Apache-2.0",
+                "size_bytes": 2900000000,
+            }],
+        })
+        page.table.selectRow(0)
+        self.app.processEvents()
+        self.assertFalse(page.install.isEnabled())
+        self.assertIn("preinstalled", page.summary.text().lower())
+
+    def test_ask_and_approval_dialogs_default_to_safe_answers(self):
+        from pcaid.gui import ApprovalDialog, AskDialog
+        ask = AskDialog("Which program?", ["Browser", "Mail"])
+        self.assertEqual(ask.answer, "")
+        ask.reject()
+        self.assertEqual(ask.answer, "")
+        approval = ApprovalDialog("delete two files")
+        self.assertFalse(approval.approved)
+        approval.reject()
+        self.assertFalse(approval.approved)
+
+
+@unittest.skipIf(gui.QT_AVAILABLE, "the fallback only applies without PySide6")
+class NoQtTests(unittest.TestCase):
+    def test_gui_entry_point_explains_the_optional_dependency(self):
+        self.assertEqual(gui.main([]), 1)
+
+
+class GuiCommandLineTests(unittest.TestCase):
+    """--help and --version must work even without a display or PySide6."""
+
+    def test_help_prints_usage_and_exits_zero(self):
+        import io
+        from contextlib import redirect_stdout
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            self.assertEqual(gui.main(["--help"]), 0)
+        self.assertIn("usage: pcaid-gui", buffer.getvalue())
+
+    def test_version_does_not_start_a_window(self):
+        import io
+        from contextlib import redirect_stdout
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            self.assertEqual(gui.main(["--version"]), 0)
+        self.assertIn("pcaid-gui 0.6.0", buffer.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

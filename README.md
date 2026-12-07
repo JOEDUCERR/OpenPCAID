@@ -1,6 +1,6 @@
 # pcaid
 
-Local, private PC troubleshooting from one terminal command.
+Local, private PC troubleshooting from a terminal or a desktop app.
 
 `pcaid` profiles the PC, picks a small AI model that fits the hardware, runs the
 model **on the PC itself**, lets it call a fixed set of read-only checks, and
@@ -8,24 +8,36 @@ guides the user through a fix. The model is cached on disk after the first
 download and is left loaded by default, because Ollama shares its model store
 and memory with other clients. Every session leaves a readable log.
 
+An optional PySide6 desktop application provides a guided, non-technical
+interface over the same engine: problem categories, live check progress,
+question and approval dialogs, employee/technician reports, searchable history,
+and a Models screen for IT-managed distribution. The terminal interface remains
+fully functional without the GUI and without any extra Python package.
+
 Nothing the user types is sent anywhere. Apart from the model download and the
 profiler's optional reachability probe, the only outbound calls are the three
-small connection/DNS tests in the `check_network` tool; no data is sent.
+small connection/DNS tests in the `check_network` tool; no data is sent. Managed
+model distribution only contacts the approved Ollama registry or an
+administrator-provided HTTPS artifact.
 
-> Status: Phase 2 complete (2026-12-04). Automated tests pass on Ubuntu
-> 24.04.4 with Python 3.12.3 and Ollama 0.32.14. Real Linux runs covered the
-> Phase 2 diagnostics, employee and unauthorized-technician modes, structured
-> report generation and saving, a redacted support-bundle export, and a real
-> approved `clear_temp_files` change with independent `VERIFIED_SUCCESS`
-> verification. Real Windows 11, macOS, AMD/Intel GPU and Python
-> 3.13/3.14/3.15 validation is **not tested** and is listed with exact commands
-> in [docs/PHASE2_VALIDATION.md](docs/PHASE2_VALIDATION.md). See
+> Status: Phase 3 complete (2026-12-07). Automated tests pass on Ubuntu
+> 24.04.4 with Python 3.12.3. The suite grew from 343 to **387 tests** (44 new
+> Phase 3 tests). Real Linux validation covered the frozen CLI/GUI/model-admin
+> bundles, a Debian `.deb` assembly, an offscreen desktop smoke test, the
+> Ed25519 catalog keygen/build/sign/verify round trip and tamper rejection.
+> Real Windows 11, macOS, production code signing/notarization, real desktop
+> interaction, real managed-model downloads and the Arch package are **not
+> tested** and are listed with exact commands in
+> [docs/PHASE3_VALIDATION.md](docs/PHASE3_VALIDATION.md). See
 > [Status and limitations](#status-and-limitations).
 >
-> Phase 1 history and its validation matrix remain in
+> Phase 2 functionality and validation remain in
+> [docs/PHASE2_VALIDATION.md](docs/PHASE2_VALIDATION.md); Phase 1 history is in
 > [docs/PHASE1_VALIDATION.md](docs/PHASE1_VALIDATION.md). For a plain-language
 > explanation of every feature, check, failure path and model-selection rule,
-> read [explanation.md](explanation.md).
+> read [explanation.md](explanation.md). User and IT guides are
+> [docs/PHASE3_USER_GUIDE.md](docs/PHASE3_USER_GUIDE.md) and
+> [docs/PHASE3_ADMIN_GUIDE.md](docs/PHASE3_ADMIN_GUIDE.md).
 
 ---
 
@@ -36,7 +48,12 @@ small connection/DNS tests in the `check_network` tool; no data is sent.
 - [Ollama](https://ollama.com/download) 0.6.4 or newer installed and running on
   the same PC. pcaid warns and falls back to advice-only on older versions.
 - Disk space for the model: about 1.0 GB (tiny) to 6.6 GB (large).
-- No Python packages. The program uses the standard library only.
+- Core and terminal interface: **no Python packages**; the standard library is
+  enough.
+- Optional desktop interface: `PySide6` (install the `gui` extra).
+- Optional IT model tooling: `cryptography` (install the `crypto` extra).
+  Without it, signed-catalog commands explain what is missing instead of
+  falling back to weak cryptography.
 
 Supported systems: Windows 10/11, macOS, and Linux (Ubuntu tested). Only NVIDIA
 GPUs and Apple Silicon count as acceleration. AMD/Intel GPUs are ignored until a
@@ -68,11 +85,35 @@ from the project folder with `python -m pcaid`.
 ### Optional: normal Python install
 
 ```sh
-python -m pip install .
+python -m pip install .                    # terminal interface only
+python -m pip install ".[gui]"             # + desktop interface
+python -m pip install ".[gui,crypto]"      # + signed model-catalog tooling
 pcaid --help
+pcaid-gui --help
+pcaid-model-admin --help
 ```
 
-`pyproject.toml` exposes the `pcaid` console command and includes `models.json`.
+`pyproject.toml` exposes `pcaid`, `pcaid-gui` and `pcaid-model-admin` and
+includes `models.json`.
+
+### Native installers and packaging
+
+Phase 3 adds PyInstaller bundles and native package workflows:
+
+| Platform | Build | Artifact |
+| --- | --- | --- |
+| Linux | `python packaging/build.py`, then `bash packaging/linux/build-deb.sh` | `.deb` |
+| Windows | `python packaging\build.py`, then `packaging\windows\build-msix.ps1` | `.msix` |
+| macOS | `python packaging/build.py`, then `bash packaging/macos/build-pkg.sh` | `.app`, `.pkg`, `.dmg` |
+| Arch | `cd packaging/arch && makepkg -si` | source package |
+
+The installers install pcaid only. They do **not** install Ollama, download a
+model, start a service, or delete reports, settings or the Ollama cache on
+uninstall. Signing uses real organisation credentials only; if none are
+configured, artifacts are clearly named `UNSIGNED`. See
+[packaging/README.md](packaging/README.md) and
+[docs/PHASE3_ADMIN_GUIDE.md](docs/PHASE3_ADMIN_GUIDE.md). Windows and macOS
+scripts have **not** been executed in this Linux workspace.
 
 ### Ollama
 
@@ -91,6 +132,13 @@ program does **not** install or start Ollama for you.
 
 ```sh
 pcaid "my laptop has been very slow since yesterday"
+```
+
+or launch the desktop app:
+
+```sh
+pcaid-gui          # installed desktop entry / console script
+pcaid --gui        # equivalent shortcut from the terminal command
 ```
 
 The first run:
@@ -168,6 +216,92 @@ fit. The real Linux smoke runs used `--model qwen3:8b` this way.
 (or the most recent one), shows a redaction preview, and writes a local zip only
 after explicit consent. `--list`, `--out PATH`, `--mode`, `--report-dir`,
 `--yes`, `--overwrite` and `--plain` are supported. Nothing is uploaded.
+
+### Desktop application
+
+`pcaid-gui` (or `pcaid --gui`) opens a six-page PySide6 application:
+
+- **Home** shows mode, Ollama/model status, problem categories and a free-text
+  problem box.
+- **Diagnosis** runs the shared engine in a background thread. A progress table
+  shows real tool start/finish events and durations; the window stays
+  responsive.
+- **Reports** renders the employee summary, findings, technician view, evidence
+  and actions for the current session.
+- **History** lists saved reports from `~/.pcaid/reports` with search, filters,
+  read-only viewing, export, delete and clear.
+- **Models** shows standalone or IT-managed model status and approval/licence
+  information.
+- **Settings** stores non-privileged preferences such as theme, preferred mode,
+  model preference and report retention.
+
+Questions use an explicit dialog; closing it leaves the question unanswered.
+Changes show an exact preview with **Reject** as the default. Closing the
+window during a session asks for confirmation and performs a safe stop; pcaid
+never force-kills a bounded check and never starts a new privileged operation
+after a stop. If PySide6 is missing, the command prints the install hint and
+exits instead of crashing. The terminal interface does not import PySide6.
+
+### Saved history
+
+`~/.pcaid/reports/` remains the source of truth. A small, rebuildable
+`index.json` caches listing metadata (date, issue, category, outcome, mode, OS,
+file name). It is not a database and is rebuilt from the report files whenever it
+is missing, corrupt or out of date.
+
+- Opening a report is read-only and runs no diagnostics.
+- Search and filters read metadata only.
+- Reports from a newer schema or damaged files are preserved and shown with a
+  compatibility warning; they are not silently rewritten or deleted.
+- Delete requires confirmation and is confined to the report folder; **Clear
+  all** requires typing `DELETE`.
+- Retention is opt-in and still requires confirmation. `0` keeps reports
+  indefinitely.
+- Support-bundle export reuses the Phase 2 preview, consent, redaction,
+  manifest, SHA-256 and owner-only permissions.
+- No conversation transcript is saved or retained automatically.
+
+### IT-managed models
+
+A protected model policy
+(`/etc/pcaid/model-policy.json` or `%PROGRAMDATA%\pcaid\model-policy.json`,
+separate from the technician policy) can pin Ed25519 public keys and point at a
+signed, versioned model catalog. pcaid verifies the signature, key validity,
+revocation, catalog expiry and rollback version before using or installing a
+model.
+
+- If the policy or catalog is present but invalid, pcaid **fails closed**; it
+  does not fall back to an unapproved model.
+- Registry models use Ollama's documented pull API and must match the signed
+  `sha256:` digest.
+- GGUF models are verified by size and SHA-256, then imported with a generated
+  Modelfile through `ollama create`.
+- Resource/platform preflight uses the Phase 1 estimator and refuses a model
+  that does not fit.
+- Every catalog entry must declare a verified `license` and `attribution`;
+  `redistribution_allowed: false` is refused.
+- Installation can be disabled by policy (`require_preinstallation` /
+  `allow_endpoint_installation: false`).
+- An update first creates an `ollama cp` backup tag and restores it on failure.
+  pcaid never deletes a working model automatically.
+
+IT tools:
+
+```sh
+pcaid-model-admin keygen          --private KEY --public PUB --key-id ID
+pcaid-model-admin build           --metadata FILE --catalog-version V --out CAT
+pcaid-model-admin sign            --catalog CAT --key KEY --key-id ID --out SIGNED
+pcaid-model-admin validate        --catalog FILE
+pcaid-model-admin verify          --catalog FILE --policy POLICY
+pcaid-model-admin status          --json
+pcaid-model-admin install         --model ID [--allow-update]
+pcaid-model-admin prepare-offline --catalog FILE --model ID --out DIR
+pcaid-model-admin policy-template --key-id ID --public-key BASE64
+```
+
+The tooling never accepts or prints a private-key password, never fabricates a
+certificate and never claims a signature succeeded when it did not. See
+[packaging/models/README.md](packaging/models/README.md) for the full workflow.
 
 ### Inside the chat
 
@@ -375,8 +509,10 @@ python -m unittest discover -s tests -v
 ```
 
 The suite uses a fake Ollama server, canned command output, and temporary
-folders. It does not need Ollama, a model, or internet. It currently has
-**343 tests** and runs in about four seconds.
+folders. It does not need Ollama, a model, internet, or a display. It currently
+has **387 tests** and runs in about four seconds. The optional GUI tests are
+skipped automatically when PySide6 is not installed; with the `gui` extra they
+run under Qt's offscreen platform.
 
 What is covered:
 
@@ -412,7 +548,21 @@ What is covered:
 - chat end-to-end: setup, caching, checks, menus, change approval and refusal,
   `--no-tools`, read-only default, `--no-changes` precedence, missing Ollama,
   too-long input,
-- UI menus and logbook sanitization, private permissions and retention.
+- UI menus and logbook sanitization, private permissions and retention,
+- Phase 3 services: shared CLI/GUI engine against fake Ollama, report build,
+  approved/unapproved model selection, managed-policy fail-closed,
+- history: index build/rebuild, corrupt and future-schema preservation,
+  search/filter without diagnostics, confirmed delete/clear/retention, path
+  containment and owner-only storage,
+- model catalog: Ed25519 round trip, tampering, unknown/revoked/expired keys,
+  catalog expiry and rollback, required licence/attribution, policy fail-closed,
+- model distribution: status/update states, digest mismatch without deletion,
+  forbidden installation, platform/resource preflight, artifact hash/size,
+- desktop: page construction/navigation, employee/technician rendering, history
+  open without diagnostics, install blocking, safe default dialogs, optional
+  dependency fallback,
+- packaging assets: Python compile checks, shell syntax checks, PyInstaller
+  bundles, Debian package assembly and signed-catalog demo (manual/CI).
 
 One test runs a real disk check on the machine running the tests. Everything
 else is fake or canned.
@@ -470,9 +620,10 @@ the transcripts; the checks are a first filter, not a grade.
 
 **Phase 2 validation status:**
 
-- Automated: **343 tests pass** on Ubuntu 24.04.4 with Python 3.12.3. See
-  [docs/PHASE2_VALIDATION.md](docs/PHASE2_VALIDATION.md) for the exact count,
-  commands and matrix.
+- Automated: **343 tests passed at Phase 2 completion**; the current Phase 3
+  suite has **387 tests** on Ubuntu 24.04.4 with Python 3.12.3. See
+  [docs/PHASE2_VALIDATION.md](docs/PHASE2_VALIDATION.md) for the exact Phase 2
+  count, commands and matrix.
 - Real Linux diagnostics: all 13 Phase 2 diagnostic tools ran through the real
   toolbox. CPU, storage, layered network, services, thermal and printer checks
   returned real measurements; the desktop correctly reported
@@ -497,6 +648,34 @@ the transcripts; the checks are a first filter, not a grade.
   `privileged` and is refused by design; its verification comparison is
   unit-tested only.
 
+**Phase 3 validation status:**
+
+- Automated: **387 tests pass** on Ubuntu 24.04.4 with Python 3.12.3; one test
+  is skipped only in the GUI-enabled run because it exercises the
+  missing-PySide6 fallback. A core-only run skips the five optional desktop
+  tests, confirming the terminal package works without PySide6. The Phase 1/2
+  suite is unchanged apart from the version bump and a shared-engine
+  integration test.
+- Frozen applications: PyInstaller 6.22.3 built the CLI, GUI and model-admin
+  bundles. The frozen CLI and admin `--help` exit 0; the frozen GUI started and
+  stayed running under the Qt offscreen platform.
+- Debian: `packaging/linux/build-deb.sh` built a 122 MB `pcaid_0.6.0_amd64`
+  package. It recommends Ollama instead of depending on it, contains no model
+  or Ollama binary, and has no deletion scripts. With no signing key it is
+  correctly labeled `_UNSIGNED.deb`.
+- Desktop: the six pages construct and navigate, the history page opens a
+  temporary report without diagnostics, the Models page blocks installation
+  when policy forbids it, and ask/approval dialogs default to safe answers.
+  A real X11 run was blocked by missing Qt `xcb` system libraries on this host;
+  only the offscreen platform was exercised.
+- Signed catalog: a disposable Ed25519 key completed keygen → build → sign →
+  verify, and a post-signing edit was rejected. Unit tests also cover unknown,
+  revoked and expired keys, expired catalogs, rollback and invalid policies.
+- Real Windows/macOS packaging, production signing/notarization, real desktop
+  interaction, real registry digests, real GGUF import/backup/restore, the Arch
+  package and Python 3.13/3.14/3.15 remain **NOT TESTED/BLOCKED**. Exact
+  commands are in [docs/PHASE3_VALIDATION.md](docs/PHASE3_VALIDATION.md).
+
 **Still waiting for a real-world check:**
 
 - Windows and macOS. Their command output parsers are tested with canned data,
@@ -517,8 +696,25 @@ the transcripts; the checks are a first filter, not a grade.
 **Known limitations:**
 
 - No automatic Ollama install or start; the program explains what to do.
-- No code signing yet. Windows SmartScreen and macOS Gatekeeper will warn.
-- Python is still required.
+- Windows and macOS installers are workflows, not validated releases. Production
+  code signing, MSIX trust, Apple Developer ID signing and notarization require
+  real credentials and were not run here. Unsigned development artifacts are
+  labeled `UNSIGNED`.
+- The desktop interface needs the optional `PySide6` package and was smoke-tested
+  offscreen only; real window-manager, multi-monitor, accessibility and
+  high-DPI behavior are unverified.
+- The source install still needs Python. Native packages bundle Python, but
+  only the Linux bundle was built in this workspace.
+- Report history keeps a rebuildable `index.json` cache beside the reports. It is
+  not a central database and is not protected against a user who can already
+  read that user's report folder.
+- Managed model distribution is fail-closed but was exercised with fake Ollama
+  and fake artifacts. A real production registry digest pull and a real GGUF
+  `ollama create`/backup/restore were not run.
+- The Ed25519 private key is a file on the IT signing machine. HSM/signing-service
+  integration is out of scope for this prototype.
+- The example model catalog and policy contain placeholders and intentionally
+  fail verification. They are templates, not trusted release data.
 - AMD/Intel GPUs are not used for acceleration.
 - Windows has no CPU load figure (no load average).
 - `check_recent_errors` may be refused for a normal Linux user; macOS `log show`
@@ -570,10 +766,21 @@ README.md               quick start
 explanation.md          plain-language guide to every feature and check
 docs/PHASE1_VALIDATION.md  Phase 1 test matrix and hardware-validation commands
 docs/PHASE2_VALIDATION.md  Phase 2 diagnostics, reports, modes and verification
-pyproject.toml          optional pip install
+docs/PHASE3_USER_GUIDE.md  employee desktop/history/models guide
+docs/PHASE3_ADMIN_GUIDE.md IT deployment, signing and model distribution guide
+docs/PHASE3_VALIDATION.md  Phase 3 test record and remaining gaps
+pyproject.toml          optional pip install with gui/crypto extras
+packaging/              PyInstaller spec, native package scripts, CI, examples
 pcaid/
   __main__.py           python -m pcaid
-  chat.py               setup + terminal chat loop, report/export commands
+  chat.py               setup + terminal chat loop, report/export commands, --gui
+  services.py           shared CLI/GUI engine, model selection, report helpers
+  gui.py                optional PySide6 desktop application (imports PySide6 only here)
+  history.py            report index, search/filter/view/export/delete/retention
+  model_catalog.py      Ed25519 catalog, policy trust, key rotation/revocation
+  model_distribution.py managed model status/install, digest and resource checks
+  model_admin.py        IT CLI: keygen/build/sign/validate/verify/status/install
+  user_settings.py      non-privileged desktop preferences
   profiler.py           hardware/software profile
   selector.py           model choice and memory estimate
   models.json           model tiers and estimator metadata
@@ -593,9 +800,9 @@ pcaid/
   logbook.py            readable + JSONL session log, permissions and retention
   privacy.py            sanitize personal data and secrets
   ui.py                 plain terminal menu/confirm helpers
-tests/                  343 tests + fake Ollama
+tests/                  387 tests + fake Ollama
 evals/                  realistic issues + runner
-install/                Linux/macOS and Windows installers
+install/                Phase 1 Linux/macOS and Windows source installers
 ```
 
 The older `PCAID/` folder in this workspace is the step-1-3 reference
@@ -604,4 +811,6 @@ implementation; the project at the workspace root is the complete build.
 ## License
 
 Prototype, not yet licensed for distribution. Confirm the Qwen3.5 model license
-(Apache 2.0 per a third-party summary) before shipping it to clients.
+(Apache 2.0 per a third-party summary) before shipping it to clients. Every
+managed-model catalog entry must state its own verified license and attribution;
+this project does not grant a model license.

@@ -1,0 +1,50 @@
+# Maintainer: pcaid project <pcaid@example.invalid>
+# Arch is a community source package, not part of the Phase 3 release workflow.
+# Build from a checkout with:  cd packaging/arch && makepkg -si
+# For an AUR/release build, replace source=() with the signed release tarball
+# and set its checksum.
+pkgname=pcaid
+pkgver=0.6.0
+pkgrel=1
+pkgdesc="Local, private PC troubleshooting with a local AI model"
+arch=('x86_64' 'aarch64')
+url="https://example.invalid/pcaid"
+license=('custom:Proprietary prototype')
+depends=('python')
+optdepends=(
+  'ollama: run the local model'
+  'python-pyside6: desktop interface'
+  'python-cryptography: signed model catalogs'
+)
+options=('!strip')
+source=()
+sha256sums=()
+
+package() {
+  local root="$startdir/../.."
+  install -d "$pkgdir/usr/lib/pcaid" "$pkgdir/usr/bin"
+  cp -a "$root/pcaid" "$pkgdir/usr/lib/pcaid/pcaid"
+  cp -a "$root/pyproject.toml" "$root/README.md" "$pkgdir/usr/lib/pcaid/"
+  install -d "$pkgdir/usr/lib/pcaid/packaging/icons"
+  cp "$root/packaging/icons/pcaid.svg" "$pkgdir/usr/lib/pcaid/packaging/icons/"
+  install -d "$pkgdir/usr/share/applications" "$pkgdir/usr/share/icons/hicolor/scalable/apps"
+  cp "$root/packaging/linux/pcaid.desktop" "$pkgdir/usr/share/applications/pcaid.desktop"
+  cp "$root/packaging/icons/pcaid.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/pcaid.svg"
+
+  cat > "$pkgdir/usr/bin/pcaid" <<'EOF'
+#!/bin/sh
+PYTHONPATH=/usr/lib/pcaid${PYTHONPATH:+:$PYTHONPATH} exec python3 -m pcaid "$@"
+EOF
+  cat > "$pkgdir/usr/bin/pcaid-gui" <<'EOF'
+#!/bin/sh
+PYTHONPATH=/usr/lib/pcaid${PYTHONPATH:+:$PYTHONPATH} exec python3 -m pcaid.gui "$@"
+EOF
+  cat > "$pkgdir/usr/bin/pcaid-model-admin" <<'EOF'
+#!/bin/sh
+PYTHONPATH=/usr/lib/pcaid${PYTHONPATH:+:$PYTHONPATH} exec python3 -m pcaid.model_admin "$@"
+EOF
+  chmod 0755 "$pkgdir/usr/bin/pcaid" "$pkgdir/usr/bin/pcaid-gui" \
+               "$pkgdir/usr/bin/pcaid-model-admin"
+}
+
+# Removing this package does not delete ~/.pcaid or the Ollama model cache.

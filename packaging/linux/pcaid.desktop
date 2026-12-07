@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=pcaid
+GenericName=Local PC troubleshooting
+Comment=Private, local PC troubleshooting with a local AI model
+Exec=/usr/bin/pcaid-gui
+Icon=pcaid
+Terminal=false
+Categories=Utility;System;
+Keywords=troubleshooting;diagnostics;support;offline;
+StartupNotify=true

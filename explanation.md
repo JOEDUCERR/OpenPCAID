@@ -12,7 +12,8 @@ and test notes, see `PROJECT.md`.
 
 ## 1. What pcaid is
 
-`pcaid` is a local PC troubleshooting assistant that runs in a terminal.
+`pcaid` is a local PC troubleshooting assistant that runs in a terminal or in a
+guided desktop window. Both use the same troubleshooting engine.
 
 You type one command and describe a problem in ordinary words:
 
@@ -52,6 +53,14 @@ explicit `y` from the user. pcaid never elevates itself.
 > change was verified with `VERIFIED_SUCCESS`. Windows, macOS, a real protected
 > technician policy and Python 3.13/3.14/3.15 have **not** been validated. See
 > `docs/PHASE2_VALIDATION.md`.
+>
+> Phase 3 was validated on the same Ubuntu host on 2026-12-07: the 387-test
+> suite passed, PyInstaller built all three frozen applications, the Debian
+> package assembled correctly, the desktop worked under Qt's offscreen
+> platform, and a disposable Ed25519 catalog completed keygen → build → sign →
+> verify with tampered data rejected. Windows, macOS, real signing/notarization,
+> real desktop interaction, real managed-model downloads and the Arch package
+> are **not** validated. See `docs/PHASE3_VALIDATION.md`.
 
 ---
 
@@ -481,6 +490,119 @@ The old 1,500-character default remains. A registry tool may declare a larger
 per-tool limit where its output is genuinely useful, but no result can exceed a
 hard 6,000-character ceiling. Structured results are sanitized recursively.
 
+### 4.20 The desktop application
+
+`pcaid-gui` (or `pcaid --gui`) opens an optional PySide6 window. It is a
+presentation layer over the same `TroubleshootingEngine`, report builder,
+permission manager, history store and support-bundle code as the terminal.
+
+- **Home** shows the mode, Ollama and model status, problem categories and a
+  free-text problem box.
+- **Diagnosis** runs the engine in a background thread, so the window stays
+  responsive. The progress table is event-driven: a row appears when a tool
+  actually starts and is marked finished only after the result returns, with the
+  measured duration.
+- **Questions** use a dialog with the model's options or a typed answer.
+  Closing the dialog leaves the question unanswered; the GUI does not invent an
+  answer.
+- **Changes** show the exact preview and require **Approve**. **Reject** is the
+  default, and closing the window rejects. The existing `PermissionManager`
+  still makes the final decision; the GUI cannot bypass it.
+- **Stop** asks the session to stop after the current bounded step. Closing the
+  window during a session asks for confirmation and uses the same safe stop.
+  pcaid never force-kills a check and never starts a new privileged operation
+  after a stop.
+- **Reports** shows employee summary, findings, technician detail, evidence and
+  actions for the current session.
+- **Models** and **Settings** show managed-model status and ordinary
+  preferences.
+
+PySide6 is imported only by `gui.py`. The core package and the terminal work
+without it; `pcaid --gui` prints the install hint and exits if it is missing.
+
+### 4.21 Saved history
+
+Saved reports stay in `~/.pcaid/reports` exactly as in Phase 2. Phase 3 adds a
+small **rebuildable** `index.json` beside them. The index stores only listing
+metadata: report ID, file name, date, issue, category, outcome, mode and OS. It
+is a cache, not a database and not the source of truth.
+
+- If the index is missing, corrupt or stale, it is rebuilt from the report
+  files.
+- Opening a report is read-only and runs no diagnostics.
+- Search and filters read the index, not the PC.
+- A damaged report or one written by a newer schema is preserved unchanged and
+  shown with a compatibility warning. It is never silently rewritten, migrated
+  or deleted.
+- Delete requires confirmation and refuses paths outside the report folder.
+  Clear-all requires typing `DELETE`.
+- Retention is opt-in; a positive day count still requires confirmation. `0`
+  keeps reports indefinitely.
+- Export reuses the Phase 2 support-bundle preview, consent, redaction,
+  manifest and SHA-256 mechanism. Nothing is uploaded.
+- Conversation text is not retained automatically, and opening history does not
+  save anything.
+
+### 4.22 Signed installation packages
+
+Phase 3 adds PyInstaller bundles for the CLI, the GUI and the IT model tool, plus
+native package workflows:
+
+- Debian/Ubuntu `.deb`,
+- Windows `.msix`,
+- macOS `.app`, `.pkg` and `.dmg`,
+- an Arch source `PKGBUILD` (community path).
+
+The installers install pcaid only. They do not install Ollama, download a
+model, start a service, create a privileged helper or delete user data. Removing
+the package leaves `~/.pcaid` reports/settings and the Ollama cache alone.
+
+Signing is real or absent, never faked. A build without an organisation key is
+named `UNSIGNED` and carries a marker file. Windows signing uses an installed
+certificate thumbprint and never accepts or prints a password. macOS signing and
+notarization use real Developer ID identities and a `notarytool` keychain
+profile. Unsigned development artifacts are explicitly not release artifacts.
+
+### 4.23 IT-managed model distribution
+
+An administrator can deploy a protected **model policy** at
+`/etc/pcaid/model-policy.json` or `%PROGRAMDATA%\pcaid\model-policy.json`,
+separate from the technician policy. The policy:
+
+- enables or disables managed distribution,
+- pins one or more Ed25519 public keys,
+- sets key validity windows and revocation,
+- points to a local or HTTPS signed catalog,
+- requires (or forbids) a non-expired catalog,
+- sets a minimum catalog version to block rollback,
+- controls external downloads, offline installs, endpoint installation,
+  preinstallation, user model selection and update approval.
+
+The **catalog** is versioned JSON signed with Ed25519 from the `cryptography`
+package. Its signature covers canonical JSON (sorted keys, compact separators,
+UTF-8, signature member removed). Every model entry must declare an ID, display
+name, Ollama tag, format, verified `license` and `attribution`. Registry entries
+need an exact `sha256:` manifest digest; GGUF entries need a SHA-256 and a local
+file or HTTPS source. `redistribution_allowed: false` is refused.
+
+At the endpoint pcaid:
+
+- verifies the policy, key, signature, expiry and version before use;
+- **fails closed** if a policy or catalog exists but cannot be trusted — it does
+  not fall back to an unapproved model;
+- checks platform and resources with the Phase 1 estimator;
+- pulls registry models through Ollama's documented API and checks the digest;
+- verifies a GGUF artifact's size and SHA-256, writes a Modelfile and uses
+  `ollama create`;
+- creates an `ollama cp` backup before updating an existing model and restores
+  it if verification fails;
+- never deletes a working model automatically.
+
+`pcaid-model-admin` provides `keygen`, `build`, `sign`, `validate`, `verify`,
+`status`, `install`, `prepare-offline` and `policy-template`. The private key is
+owner-only and stays on the IT signing machine. The tooling never prints or
+accepts a key password and never claims a signature it did not verify.
+
 ---
 
 ## 5. How to run it
@@ -492,7 +614,9 @@ hard 6,000-character ceiling. Structured results are sanitized recursively.
 - Ollama **0.6.4 or newer** installed and running on the same PC. Older
   versions get advice-only mode with a warning.
 - Disk space for the chosen model (about 1.0 GB to 6.6 GB), cached by Ollama.
-- No Python packages: only the standard library is used.
+- Core and terminal interface: no Python packages, standard library only.
+- Optional desktop interface: `PySide6` (the `gui` extra).
+- Optional IT model tooling: `cryptography` (the `crypto` extra).
 
 Supported systems: Windows 10/11, macOS, Linux. This workspace tested Ubuntu
 24.04.4; Windows, macOS, Arch and other distributions are not part of the
@@ -515,9 +639,17 @@ powershell -ExecutionPolicy Bypass -File install\install.ps1
 Or install as a normal Python package:
 
 ```sh
-python -m pip install .
+python -m pip install .                # terminal only
+python -m pip install ".[gui]"         # + desktop
+python -m pip install ".[gui,crypto]"  # + signed model catalog tooling
 pcaid --help
+pcaid-gui --help
+pcaid-model-admin --help
 ```
+
+Native packages can also be built with the scripts in `packaging/`; see
+[packaging/README.md](packaging/README.md). The installers do not install Ollama
+or a model.
 
 Or run it directly from the project folder without installing:
 
@@ -530,6 +662,8 @@ python3 -m pcaid "describe the problem"
 ```sh
 pcaid                                      # asks for the problem first
 pcaid "my laptop is slow"                  # describe it on the command line
+pcaid-gui                                  # open the desktop application
+pcaid --gui                                # same, from the terminal command
 pcaid --light "no sound"                   # smallest model
 pcaid --heavy "PC freezes"                 # largest model that fits, may be slow
 pcaid --model qwen3.5:2b "printer offline" # skip the selector
@@ -570,6 +704,7 @@ pcaid --explain "wifi drops"               # show all selection reasoning
 | `--no-network` | skip the internet reachability probe during profiling |
 | `--mode employee\|technician` | employee mode (default) or detailed technician mode |
 | `--technician-policy PATH` | use a protected technician policy at a non-default path |
+| `--gui` | open the optional desktop application instead of the terminal |
 
 `pcaid export-report [REPORT]` is a separate subcommand. It loads a saved report
 (or the most recent one), shows a redaction preview, and writes a local zip only
@@ -1125,7 +1260,12 @@ need to know exactly what was recorded.
 | `~/.pcaid/state/sessions.json` | live session registry: random id, tag, PID, start time |
 | `~/.pcaid/state/registry.lock` | OS advisory lock for registry updates |
 | `~/.pcaid/state/active.json` | old prototype marker; removed without deleting a model |
+| `~/.pcaid/reports/report-<id[:12]>.json` | saved diagnostic report (source of truth) |
+| `~/.pcaid/reports/index.json` | rebuildable listing metadata cache |
+| `~/.pcaid/settings.json` | non-privileged desktop preferences |
 | Ollama's own model folder | cached model files, managed by Ollama; pcaid never deletes them |
+| `/etc/pcaid/technician-policy.json` | protected technician policy (not written by pcaid) |
+| `/etc/pcaid/model-policy.json` | protected model trust policy (not written by pcaid) |
 
 Use `--log-dir`, `--log-retention-days`, `--state-dir`, `--no-log` and
 `--unload` to change this behavior. `--keep` and `--keep-loaded` are deprecated
@@ -1134,11 +1274,12 @@ no-ops.
 The project itself contains:
 
 ```
-pcaid/              the program
-tests/              343 tests and a fake Ollama server
+pcaid/              the program (core, CLI, optional GUI, history, model tooling)
+tests/              387 tests and a fake Ollama server
 evals/              28 realistic issues and a real-model runner
-install/            Linux/macOS and Windows installers
-docs/               Phase 1 and Phase 2 validation matrices and hardware commands
+install/            Phase 1 Linux/macOS and Windows source installers
+packaging/          PyInstaller bundles, native package scripts, CI, examples
+docs/               Phase 1/2/3 validation, Phase 3 user and admin guides
 README.md           quick start
 PROJECT.md          design, decisions, status and log
 explanation.md      this file
@@ -1154,9 +1295,11 @@ explanation.md      this file
 python3 -m unittest discover -s tests -v
 ```
 
-This currently runs **343 tests** in about four seconds. They use a fake Ollama
-server, canned command output and temporary folders. No Ollama, model or
-internet connection is needed. Coverage includes:
+This currently runs **387 tests** in about four seconds. They use a fake Ollama
+server, canned command output and temporary folders. No Ollama, model, internet
+connection or display is needed. With PySide6 installed, the optional GUI tests
+run under Qt's offscreen platform; without it they are skipped automatically.
+Coverage includes:
 
 - profiler summary wording, parsers, cgroup limits and NVIDIA free VRAM,
 - selector memory estimates, context sizes, outcomes and edge cases,
@@ -1186,11 +1329,22 @@ internet connection is needed. Coverage includes:
 - persistent download cache, no deletion, `--unload`, shared-use skipping,
   locked session registry, legacy-marker cleanup,
 - end-to-end chat with typed input, approvals and refusals,
-- menus, log sanitization, private file permissions and retention.
+- menus, log sanitization, private file permissions and retention,
+- Phase 3 shared engine, approved/unapproved model selection and managed-policy
+  fail-closed,
+- history index rebuild, corrupt/future-schema preservation, search/filter
+  without diagnostics, confirmed delete/clear/retention and path containment,
+- Ed25519 catalog keygen/build/sign/verify, tampering, unknown/revoked/expired
+  keys, expiry, rollback, licence/attribution and policy fail-closed,
+- managed model status/update states, digest mismatch without deletion,
+  forbidden installation, platform/resource preflight and artifact hash checks,
+- desktop pages, report rendering, history opening, install blocking, safe
+  default ask/approval dialogs and optional dependency fallback.
 
 One test runs a real disk check on the machine running the tests; everything
 else is fake or canned. Real hardware validation is tracked in
-`docs/PHASE1_VALIDATION.md` and `docs/PHASE2_VALIDATION.md`.
+`docs/PHASE1_VALIDATION.md`, `docs/PHASE2_VALIDATION.md` and
+`docs/PHASE3_VALIDATION.md`.
 
 ### Real-model evaluation set
 
@@ -1247,11 +1401,36 @@ python3 -m pcaid.selector --explain  # why this model was chosen
 - Real `flush_dns_cache` verification and real print-service verification.
   `restart_print_spooler` is `privileged` and refused by design, so only its
   comparison logic is tested.
+- Phase 3 Windows and macOS packages: the MSIX and `.app`/`.pkg`/`.dmg` scripts
+  were reviewed but could not run on the Linux build host.
+- Real desktop interaction: only the Qt offscreen platform was exercised. A real
+  X11 run was blocked by missing Qt `xcb` system libraries.
+- Production code signing, MSIX trust, Debian repository signing, Apple
+  Developer ID signing and notarization.
+- Real managed-model registry digest pulls and real GGUF
+  `ollama create`/backup/restore. These were tested with a fake Ollama server and
+  fake artifacts.
+- A real protected model policy installed under `/etc/pcaid` or
+  `%PROGRAMDATA%\pcaid`, with real ownership and ACL checks.
+- The Arch `PKGBUILD` build, and installer install/uninstall cycles on disposable
+  VMs.
 
 **Known limitations:**
 
-- Python 3.12+ must be installed. Packaging that removes Python is future work.
-- No code signing yet, so Windows SmartScreen and macOS Gatekeeper will warn.
+- The source install still needs Python 3.12+. Native packages bundle Python, but
+  only the Linux bundle was built here.
+- Windows/macOS installers are unsigned unless organisation credentials are
+  supplied, so SmartScreen and Gatekeeper warnings are expected for development
+  artifacts. Unsigned artifacts are labeled `UNSIGNED`.
+- The desktop interface needs the optional PySide6 package. Real
+  window-manager, multi-monitor, accessibility and high-DPI behavior are
+  unverified.
+- Report history uses a rebuildable `index.json` cache, not a database. It is
+  only as private as the user's report folder.
+- Managed model signing uses an Ed25519 private key file on the IT signing
+  machine; HSM/signing-service integration is out of scope.
+- Example catalog/policy files contain placeholders and intentionally fail
+  verification.
 - AMD and Intel GPUs are not used for acceleration.
 - Windows has no CPU load figure (no load average).
 - A normal Linux user may not be allowed to read the system journal.

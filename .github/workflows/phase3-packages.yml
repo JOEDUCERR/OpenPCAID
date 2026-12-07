@@ -1,0 +1,123 @@
+name: Phase 3 packages
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches:
+      - dev
+      - main
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests (Ubuntu)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install core and optional dependencies
+        run: |
+          python -m pip install --upgrade pip
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0
+          python -m pip install ".[gui,crypto]"
+      - name: Run tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover -s tests -v
+
+  linux:
+    name: DEB (Ubuntu)
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[gui,crypto]" pyinstaller
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0
+      - name: Build frozen applications
+        run: python packaging/build.py --clean
+      - name: Smoke-test frozen applications
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          ./dist/pcaid/pcaid --help >/dev/null
+          ./dist/pcaid-model-admin/pcaid-model-admin --help >/dev/null
+          ./dist/pcaid-gui/pcaid-gui --help >/dev/null
+      - name: Build DEB
+        env:
+          # Never printed. Empty on forks, which correctly produces UNSIGNED.
+          PCAID_DEBSIGN_KEY: ${{ secrets.PCAID_DEBSIGN_KEY }}
+        run: bash packaging/linux/build-deb.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pcaid-deb
+          path: dist/packages/*
+          if-no-files-found: error
+
+  windows:
+    name: MSIX (Windows)
+    needs: test
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[gui,crypto]" pyinstaller
+      - name: Build frozen applications
+        run: python packaging/build.py --clean
+      - name: Build MSIX
+        shell: pwsh
+        env:
+          # Real certificate thumbprint only. Never a password.
+          PCAID_WINDOWS_CERT_THUMBPRINT: ${{ secrets.PCAID_WINDOWS_CERT_THUMBPRINT }}
+        run: ./packaging/windows/build-msix.ps1 -Publisher "CN=${{ vars.PCAID_WINDOWS_PUBLISHER || 'pcaid development' }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pcaid-msix
+          path: dist/packages/*
+          if-no-files-found: error
+
+  macos:
+    name: PKG and DMG (macOS)
+    needs: test
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[gui,crypto]" pyinstaller
+      - name: Build frozen applications
+        run: python packaging/build.py --clean
+      - name: Build, sign and notarize when credentials exist
+        env:
+          PCAID_MACOS_SIGNING_IDENTITY: ${{ secrets.PCAID_MACOS_SIGNING_IDENTITY }}
+          PCAID_MACOS_INSTALLER_IDENTITY: ${{ secrets.PCAID_MACOS_INSTALLER_IDENTITY }}
+          PCAID_NOTARY_PROFILE: ${{ secrets.PCAID_NOTARY_PROFILE }}
+        run: bash packaging/macos/build-pkg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pcaid-macos
+          path: dist/packages/*
+          if-no-files-found: error

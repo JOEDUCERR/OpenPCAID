@@ -1,0 +1,53 @@
+{
+  "models": [
+    {
+      "id": "qwen-small",
+      "display_name": "Qwen 2B (approved)",
+      "ollama_tag": "qwen3.5:2b",
+      "format": "ollama_registry",
+      "license": "Apache-2.0",
+      "attribution": "Qwen model by Alibaba Cloud; see the publisher's model card for the exact license and notices.",
+      "digest": "sha256:REPLACE_WITH_THE_EXACT_UPSTREAM_MANIFEST_DIGEST",
+      "size_bytes": 2900000000,
+      "min_ram_gb": 6,
+      "min_vram_gb": 0,
+      "context_limit": 32768,
+      "platforms": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "darwin-amd64",
+        "darwin-arm64"
+      ],
+      "source": {
+        "type": "registry"
+      },
+      "redistribution_allowed": true
+    },
+    {
+      "id": "qwen-medium-gguf",
+      "display_name": "Qwen 4B internal GGUF (example)",
+      "ollama_tag": "pcaid/qwen4b-q4",
+      "format": "gguf",
+      "license": "Apache-2.0",
+      "attribution": "Qwen model by Alibaba Cloud; converted and distributed internally under the publisher's terms.",
+      "sha256": "REPLACE_WITH_THE_EXACT_SHA256_OF_THE_GGUF_ARTIFACT",
+      "size_bytes": 3400000000,
+      "min_ram_gb": 8,
+      "min_vram_gb": 0,
+      "context_limit": 32768,
+      "platforms": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "darwin-amd64",
+        "darwin-arm64"
+      ],
+      "source": {
+        "type": "file",
+        "path": "/srv/pcaid/models/qwen3.5-4b-q4_k_m.gguf"
+      },
+      "redistribution_allowed": true
+    }
+  ]
+}

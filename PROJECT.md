@@ -1,6 +1,6 @@
 # PROJECT.md: pcaid (working name)
 
-_Last updated: 2026-12-04_
+_Last updated: 2026-12-07_
 
 > Update rule: this file is updated at the end of **every** completed piece of work
 > (new file, change, test result, decision). Newest log entry goes first.
@@ -97,7 +97,14 @@ IT experience.
 | Support bundle has a manifest, SHA-256 hashes, redaction preview, explicit consent, fixed safe names, owner-only permissions and no upload | Done |
 | Output cap remains 1,500 characters by default, with per-tool limits and a hard 6,000-character ceiling | Done |
 | Phase 2 real Linux validation covers diagnostics, modes, reports, export and one approved change with `VERIFIED_SUCCESS`; Windows/macOS and a real protected policy remain NOT TESTED | Known gap |
-| Do not start Phase 3 (GUI, dashboard, remote management, telemetry, cloud inference) | Agreed |
+| Do not start Phase 4 (remote management, telemetry, cloud inference, web dashboard) | Agreed |
+| Phase 3: guided desktop UI, report history, native packages, IT-managed model distribution; preserve Phase 1/2 architecture and security | Done |
+| GUI framework: optional PySide6, imported only by `pcaid/gui.py`; core and CLI work without it | Done |
+| Bundler: PyInstaller for frozen CLI/GUI/model-admin; native `.deb`, `.msix`, `.app`/`.pkg`/`.dmg`, Arch source `PKGBUILD` | Done; only Linux executed |
+| History keeps report JSON as the source of truth with a rebuildable metadata `index.json`; no database | Done |
+| Model policy is separate from technician policy; invalid policy fails closed | Done |
+| Catalogs use Ed25519 (`cryptography`), pinned keys, validity windows, revocation, expiry and rollback protection | Done |
+| Every catalog entry requires licence and attribution; redistribution-disallowed entries are refused | Done |
 | Weak-PC fallback ladder: no-AI runbooks, tiny model, remote model on LAN, offline model from USB | Proposed (only `--light` / `--model` advice exists) |
 | Prototype on Ollama behind a runtime interface; later swap to llama.cpp in a temp folder | Proposed |
 
@@ -110,9 +117,17 @@ IT experience.
 - [~] 5. Permission layer + command log + changing tools (DNS cache, temp files, print service). Tested with fakes and in temporary folders; real Windows/macOS runs and a real approved change pending
 - [~] 6. Terminal UI: streaming output and plain option menus are done. Live status, arrow-key menus and a full-screen layout are not
 - [~] 7. Lifecycle: persistent cache, guarded session registry, `--unload`, legacy-marker cleanup. Fake-server tested; real Phase 1 hardware validation pending
-- [~] 8. Packaging: `pyproject.toml` (Python 3.12+), Linux/macOS and Windows installers. No code signing, no VM matrix, no real Mac test
+- [x] 8. Packaging: `pyproject.toml` (Python 3.12+), Linux/macOS and Windows source installers. Phase 3 supersedes this with PyInstaller bundles and native package workflows; signing was not tested with real credentials
 - [~] 9. Evaluation set: 28 realistic issues + a runner. Written; not yet run as a batch against a real model
 - [~] 10. Phase 2: expanded diagnostics, structured reports, post-fix verification, support-bundle export and employee/technician modes. Implemented and tested on Linux, including a real approved `clear_temp_files` change with `VERIFIED_SUCCESS`; Windows/macOS, a real protected technician policy and real DNS/print verification remain NOT TESTED
+- [x] 11. Phase 3 shared services: `services.py` gives the CLI and GUI one engine, model selection, report builder and export path
+- [x] 12. Phase 3 desktop: optional PySide6 GUI with categories, event-driven progress, ask/approval dialogs, employee/technician reports, models, settings and safe stop
+- [x] 13. Phase 3 history: rebuildable metadata index, search/filter/view/export/delete/clear/retention over the existing report store, owner-only storage
+- [x] 14. Phase 3 model trust: Ed25519 signed catalog, protected model policy, key rotation/revocation/expiry, rollback protection, licence/attribution enforcement
+- [x] 15. Phase 3 distribution: approved registry pulls with digest checks, GGUF import with SHA-256 and Modelfile, resource/platform preflight, backup/restore, no automatic deletion
+- [x] 16. Phase 3 IT tooling: `pcaid-model-admin` keygen/build/sign/validate/verify/status/install/prepare-offline/policy-template
+- [x] 17. Phase 3 packaging: PyInstaller bundles, Debian/MSIX/macOS/Arch scripts, CI, real-credentials-only signing with `UNSIGNED` labeling
+- [x] 18. Phase 3 tests and docs: 44 new tests, Python compile checks, frozen-bundle and Debian assembly validation, Ed25519 round trip, user/admin/validation guides. Windows/macOS/signing/real-desktop/real-model-download/Arch remain NOT TESTED
 
 ## 5. Layout
 
@@ -143,22 +158,35 @@ pcaid/
   privacy.py         # redact names, paths, addresses, secrets
   runtime.py         # step 7: persistent cache, unload, guarded session registry
   ui.py              # plain terminal menu/confirm helpers
-  chat.py            # the terminal program, /report and /export-report
+  chat.py            # the terminal program, /report, /export-report, --gui
+  services.py        # Phase 3: shared CLI/GUI engine and report helpers
+  gui.py             # Phase 3: optional PySide6 desktop application
+  history.py         # Phase 3: report index, search/filter/view/export/delete
+  model_catalog.py   # Phase 3: Ed25519 catalogs, policy trust, rotation/revocation
+  model_distribution.py # Phase 3: managed status/install, digest and resource checks
+  model_admin.py     # Phase 3: IT keygen/build/sign/validate/verify/status/install
+  user_settings.py   # Phase 3: non-privileged desktop preferences
 tests/
   fake_ollama.py     # fake server (not part of the product)
   test_profiler.py, test_selector.py, test_ollama_client.py, test_session.py,
   test_chat.py, test_toolbox.py, test_checks.py, test_actions.py,
   test_permissions.py, test_runtime.py, test_privacy.py, test_ui.py,
   test_diagnostics.py, test_reports.py, test_verification.py,
-  test_support_bundle.py, test_modes.py
+  test_support_bundle.py, test_modes.py,
+  test_phase3_history.py, test_phase3_models.py, test_phase3_services.py,
+  test_phase3_gui.py
 evals/
   cases.json         # 28 realistic issues
   run_evals.py       # real-model harness
 install/
-  install.sh, install.ps1
+  install.sh, install.ps1   # Phase 1 source installers
+packaging/           # Phase 3: PyInstaller, native package scripts, CI, icons, examples
 docs/
   PHASE1_VALIDATION.md  # test matrix and remaining hardware commands
   PHASE2_VALIDATION.md  # Phase 2 diagnostics, reports, modes, verification and export
+  PHASE3_USER_GUIDE.md  # employee desktop/history/models guide
+  PHASE3_ADMIN_GUIDE.md # IT deployment, signing and model distribution guide
+  PHASE3_VALIDATION.md  # Phase 3 test record and remaining gaps
 ```
 
 Commands (from the project root):
@@ -170,15 +198,19 @@ Commands (from the project root):
     (deprecated), `--no-download`, `--max-tools N`, `--ollama-url`,
     `--log-dir`, `--log-retention-days`, `--state-dir`, `--no-log`, `--plain`,
     `--explain`, `--no-network`, `--mode employee|technician`,
-    `--technician-policy PATH`
+    `--technician-policy PATH`, `--gui`
   - Inside the chat: `/help`, `/info`, `/tools`, `/system`, `/log`, `/reset`,
     `/report`, `/report technician`, `/report save`, `/export-report [PATH]`,
     `/mode`, `/exit`
+- `pcaid-gui` (or `pcaid --gui`) opens the optional desktop application
+- `pcaid-model-admin` with `keygen`, `build`, `sign`, `validate`, `verify`,
+  `status`, `install`, `prepare-offline` and `policy-template`
+- `python packaging/build.py [--clean]` builds the PyInstaller bundles
 - `python -m pcaid export-report [REPORT]` with `--list`, `--out`, `--mode`,
   `--report-dir`, `--yes`, `--overwrite`, `--plain`
 - `python -m pcaid.profiler` (summary), `--json`, `--no-network`
 - `python -m pcaid.selector` (probe this PC, auto), `--light`, `--heavy`, `--ctx N`, `--table`, `--profile FILE`
-- `python -m unittest discover -s tests -v` (343 tests, about four seconds)
+- `python -m unittest discover -s tests -v` (387 tests, about four seconds)
 - `python -m evals.run_evals --model qwen3.5:4b` (real model required)
 
 ## 6. Selector rules (current)
@@ -326,6 +358,32 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
   protected technician policy, Windows 11, macOS and Python 3.13/3.14/3.15 were
   **not run**. See `docs/PHASE2_VALIDATION.md` for the matrix and commands.
 
+### Phase 3 automated and Linux validation, 2026-12-07
+
+- Full suite: **387 tests pass**, 1 skipped only in the GUI-enabled run
+  (the missing-PySide6 fallback test). 44 tests are new Phase 3 tests across
+  history, catalog/distribution, shared services and the desktop.
+- Desktop: PySide6 6.12.1 on the Qt offscreen platform constructed and navigated
+  all six pages, opened a temporary history report without diagnostics, blocked
+  installation under a preinstallation policy, and kept ask/approval defaults
+  safe. A real X11 `xvfb-run` smoke test was blocked by missing Qt `xcb` system
+  libraries on this host.
+- Frozen builds: PyInstaller 6.22.3 produced `dist/pcaid`, `dist/pcaid-gui` and
+  `dist/pcaid-model-admin`. CLI/admin `--help` exited 0; the GUI stayed running
+  under the offscreen platform. Fresh frozen CLI and GUI ran single-file with no
+  extra `*.py` files; `--gui` was exercised from the source tree.
+- Debian: `build-deb.sh` produced a 122 MB `pcaid_0.6.0_amd64_UNSIGNED.deb`.
+  `dpkg-deb` inspection confirmed `Recommends: ollama`, no Ollama/model inside,
+  wrappers in `/usr/bin`, and no deletion actions in `postrm`.
+- Catalog trust: disposable Ed25519 keygen → build → sign → verify succeeded;
+  editing the catalog after signing produced
+  `VERIFICATION FAILED: the model catalog signature is invalid`.
+- Not run: Windows MSIX, macOS app/pkg/dmg, production signing/notarization,
+  real protected model policy under `/etc` or `%PROGRAMDATA%`, real registry
+  digest pulls, real GGUF `ollama create`/backup/restore, Arch `makepkg`,
+  installer install/uninstall on disposable VMs, real desktop interaction and
+  Python 3.13/3.14/3.15. See `docs/PHASE3_VALIDATION.md`.
+
 ## 10. Open questions and known limitations
 
 - **The full tool loop has run once with a real model on Linux, but not broadly yet.** It worked
@@ -345,6 +403,30 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
   macOS collectors are canned-output tested only. SMART, thermal, fan, battery
   and service data vary by hardware and privilege; missing data is reported as
   unavailable, never as healthy.
+- **Phase 3 is Linux-validated, not cross-platform-validated.** Windows MSIX and
+  macOS `.app`/`.pkg`/`.dmg` scripts were reviewed but not executed on Linux.
+  Production signing, MSIX trust, Developer ID signing and notarization were not
+  run. Unsigned artifacts are labeled `UNSIGNED` and must not be published as
+  release builds.
+- **Desktop behavior was smoke-tested offscreen only.** Real window managers,
+  multi-monitor, accessibility, high-DPI and packaged desktop installs are not
+  verified. PySide6 is optional; the terminal package must stay usable without
+  it.
+- **Managed model distribution was tested with fake Ollama and fake artifacts.**
+  A real production registry digest pull, real GGUF `ollama create`, and real
+  backup/restore were not run. Placeholder example digests intentionally fail.
+- **A real protected model policy was not installed under `/etc/pcaid` or
+  `%PROGRAMDATA%\pcaid`.** Tests use temporary directories and environment
+  overrides; Windows ACL checks are best-effort and unverified on a real domain
+  machine.
+- **The Arch PKGBUILD is a community source path**, not part of the automated
+  release workflow, and was not built with `makepkg`.
+- **History is a per-user local cache.** `index.json` is rebuildable and no more
+  private than the report folder. It is not centrally indexed and nothing is
+  uploaded.
+- **The Ed25519 private key is a file on the signing machine.** HSM or signing
+  service integration is out of scope; the private key must never be on an
+  endpoint or in the repository.
 - **Technician mode is fail-closed.** The policy must be in a protected
   administrator-controlled location and pass schema, ownership and write-
   permission checks. A real administrator-installed policy was not tested on
@@ -365,9 +447,12 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
   macOS `log show` is slow, so it looks back at most 6 hours.
 - Tool output can contain prompt-injection text. All tools are read-only or user-approved,
   which limits the damage, but this needs care before adding more change tools.
-- `python3` 3.12+ must be installed (stable releases). Packaging that removes
-  Python is future work. Only 3.12.3 was available locally for Phase 1; 3.13,
-  3.14 and 3.15 are **not tested**.
+- `python3` 3.12+ must be installed for a source install (stable releases).
+  Phase 3 native packages bundle Python with PyInstaller, but only the Linux
+  bundle was built here. Only 3.12.3 was available locally; 3.13, 3.14 and 3.15
+  are **not tested**.
+- Desktop installs need the optional PySide6 package. Packaged builds include
+  it; the core and terminal never import it.
 - `runtime.sweep_orphans` only removes stale *session records*. It never deletes
   or unloads a model. A live PID wins, but the registry also stores a process
   start time: a reused PID with a different start time is treated as stale on
@@ -407,8 +492,11 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
 - The system prompt is still a first draft. Tune its wording after seeing more real answers.
 - The weak-PC fallback ladder (runbooks, LAN model, USB model) is still only advice in the
   error message, not implemented.
-- No code signing. Windows SmartScreen / macOS Gatekeeper will warn. No VM matrix, no real Mac.
-- Python is still required on the client PC. Packaging must remove that eventually.
+- No tested code signing. Windows SmartScreen / macOS Gatekeeper will warn for
+  unsigned development artifacts; real organisation credentials were not
+  available. No VM matrix and no real Mac.
+- A source install still needs Python on the client PC. Phase 3 native packages
+  bundle Python, but only the Linux bundle was built here.
 - `models.json` is package data in `pyproject.toml`; verify it ships in a built wheel.
 - Name `pcaid` is a placeholder. Model license needs confirmation before distribution.
 
@@ -453,6 +541,27 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
 
 ## 12. Log (newest first)
 
+- **2026-12-07 (Phase 3)**: Added the guided desktop application, report
+  history, native packaging and IT-managed model distribution. New modules:
+  `services.py` (one engine for CLI and GUI), `gui.py` (optional PySide6, six
+  pages, background worker, real tool progress, ask/approval dialogs, safe stop),
+  `history.py` (rebuildable `index.json`, search/filter/view/export/delete/
+  clear/retention over the existing report store), `model_catalog.py` (Ed25519
+  signed catalogs, protected policy, key rotation/revocation/expiry, rollback,
+  required licence/attribution), `model_distribution.py` (approved registry
+  digest pulls, GGUF SHA-256 + Modelfile import, resource/platform preflight,
+  backup/restore, no automatic deletion), `model_admin.py` (IT CLI) and
+  `user_settings.py`. `chat.py` gained `--gui` and managed-catalog model
+  selection; the shared engine fails closed on an invalid policy.
+  Packaging: PyInstaller spec/build, Debian, Windows MSIX, macOS app/pkg/dmg,
+  Arch PKGBUILD, icon, CI workflow, example catalog/policy and IT guide. Signing
+  uses real credentials only; unsigned artifacts are labeled `UNSIGNED`.
+  Validation: 387 tests pass (44 new), frozen CLI/GUI/model-admin built, a
+  122 MB Debian package assembled and inspected, desktop smoke-tested offscreen,
+  Ed25519 keygen/build/sign/verify passed and tampered data was rejected.
+  Windows, macOS, production signing/notarization, real desktop interaction,
+  real managed-model downloads, a real protected policy, Arch and Python
+  3.13/3.14/3.15 remain NOT TESTED/BLOCKED; see `docs/PHASE3_VALIDATION.md`.
 - **2026-12-04 (Phase 2)**: Added expanded diagnostics, structured reports,
   post-fix verification, support-bundle export and employee/technician modes.
   New modules: `diagnostics.py`, `reports.py`, `verification.py`,

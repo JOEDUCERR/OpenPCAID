@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img"
+     aria-label="pcaid">
+  <rect width="256" height="256" rx="48" fill="#2f6f9f"/>
+  <path d="M52 96 L128 48 L204 96 L204 176 L128 224 L52 176 Z"
+        fill="none" stroke="#ffffff" stroke-width="12" stroke-linejoin="round"/>
+  <path d="M86 116 h84 M86 140 h60 M86 164 h68" stroke="#ffffff"
+        stroke-width="12" stroke-linecap="round"/>
+</svg>

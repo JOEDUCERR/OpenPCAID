@@ -29,26 +29,21 @@ import sys
 import time
 from typing import Optional
 
-from . import __version__
-from .actions import build_action_tools
-from .diagnostics import build_diagnostic_tools
 from .logbook import LogBook
 from .modes import EMPLOYEE, TECHNICIAN, resolve_mode
 from .ollama_client import DEFAULT_URL, ChatChunk, OllamaClient, OllamaError
-from .permissions import PermissionManager
 from .profiler import collect_profile, summarize
 from .prompts import build_system_prompt
-from .reports import (ReportBuilder, latest_report, load_report, render_employee,
-                       render_technician, save_report)
+from .reports import latest_report, load_report, save_report
 from .runtime import Lifecycle
 from .selector import (assess_model, find_model, format_selection, load_models,
                        select_model, spec_from_ollama)
+from .services import (build_session_report, build_toolbox, export_preview,
+                       render_report, write_support_bundle)
 from .session import (DEFAULT_MAX_TOOL_CALLS, DEFAULT_NUM_CTX, MessageTooLong,
                       Notice, Session, SessionStats, ToolDone, ToolStart)
-from .support_bundle import (ExportError, build_preview, export_support_bundle)
-from .toolbox import ToolContext, Toolbox
+from .support_bundle import ExportError
 from .ui import Console
-from .verification import VerificationRecorder
 
 HELP_TEXT = """\
 Commands:
@@ -120,6 +115,8 @@ def _parse_args(argv: Optional[list] = None) -> argparse.Namespace:
                         help="employee mode (default) or read-only/detailed technician mode")
     parser.add_argument("--technician-policy", metavar="PATH",
                         help="path to the protected technician policy (enterprise/testing only)")
+    parser.add_argument("--gui", action="store_true",
+                        help="open the desktop interface (requires the optional PySide6 package)")
     return parser.parse_args(argv)
 
 
@@ -171,6 +168,69 @@ def _gpu_fault_hint(message: str) -> str:
 def _pick_model(args: argparse.Namespace, profile: dict, console: Console):
     """Return (tag, ModelSpec or None). Prints the choice and reasons."""
     models, settings = load_models()
+
+    # An administrator-managed catalog is authoritative for the CLI too. A
+    # missing or invalid policy does not restrict standalone pcaid, but a
+    # present policy that cannot be verified fails closed before any download.
+    from .model_catalog import load_policy
+    policy_state = load_policy()
+    if policy_state.error:
+        console.print(console.red(
+            "The managed model policy is present but cannot be trusted: "
+            + policy_state.error))
+        console.print(console.dim(
+            "pcaid fails closed. Ask IT to repair the protected model policy."))
+        return None, None
+    if policy_state.active:
+        from .model_distribution import ModelManager
+        manager = ModelManager(profile=profile,
+                               client=OllamaClient(args.ollama_url))
+        view = manager.status()
+        if view.get("error"):
+            console.print(console.red(
+                "The managed model catalog cannot be used: " + view["error"]))
+            console.print(console.dim(
+                "pcaid fails closed and will not download or run a model."))
+            return None, None
+        installed = [item for item in view.get("models") or []
+                     if item.get("status") == "installed" and item.get("approved")]
+        if not installed:
+            console.print(console.red(
+                "No approved model is installed on this PC."))
+            console.print(console.dim(
+                "Ask IT to preinstall an approved model, or use "
+                "pcaid-model-admin with the managed policy."))
+            return None, None
+        policy = policy_state.policy or {}
+        default = installed[0]
+        requested = args.model
+        if requested:
+            match = next((item for item in installed
+                          if requested in (item.get("tag"), item.get("id"))), None)
+            if match is None:
+                console.print(console.red(
+                    f"{requested} is not an installed model approved by the managed catalog."))
+                console.print(console.dim(
+                    "The managed policy does not permit an unapproved model."))
+                return None, None
+            if match.get("tag") != default.get("tag") and not policy.get(
+                    "allow_user_model_selection", False):
+                console.print(console.red(
+                    "The managed policy does not allow a user-selected model."))
+                return None, None
+            chosen = match
+        else:
+            chosen = default
+        tag = str(chosen.get("tag") or "")
+        spec = find_model(models, tag)
+        console.line("Model:", f"{chosen.get('display_name') or tag} ({tag})")
+        console.print(console.dim(
+            "Managed catalog: approved model; licence " +
+            str(chosen.get("license") or "listed by the catalog") + "."))
+        if args.light or args.heavy:
+            console.print(console.dim(
+                "The managed catalog chooses the model; --light/--heavy are ignored."))
+        return tag, spec
 
     if args.model:
         spec = find_model(models, args.model)
@@ -282,56 +342,24 @@ def _os_facts(profile: dict):
 
 # ---------------------------------------------------------------------------
 # Reports and export
+#
+# The application logic lives in services.py so the terminal and desktop cannot
+# drift apart. These helpers only adapt it to the terminal Console.
 # ---------------------------------------------------------------------------
 
-def _report_platform(profile: dict) -> dict:
-    """Bounded platform facts for a report. No host name, user or address."""
-    os_info = profile.get("os") or {}
-    cpu = profile.get("cpu") or {}
-    memory = profile.get("memory") or {}
-    gpus = []
-    for gpu in profile.get("gpus") or []:
-        if isinstance(gpu, dict):
-            gpus.append({"name": gpu.get("name"), "memory_gb": gpu.get("memory_gb")})
-    return {
-        "name": os_info.get("name"),
-        "version": os_info.get("version"),
-        "family": os_info.get("family"),
-        "arch": os_info.get("arch") or profile.get("arch"),
-        "environment": {
-            "cpu": cpu.get("model"),
-            "logical_cores": cpu.get("logical_cores"),
-            "memory_gb": memory.get("total_gb"),
-            "gpus": gpus,
-        },
-    }
-
-
 def _build_session_report(session: Session, authorization, profile: dict, tag: str) -> dict:
-    builder = ReportBuilder(
-        session.issue,
-        mode=authorization.mode,
-        platform_info=_report_platform(profile),
-        app_version=__version__,
-        model=tag,
-        model_id=tag,
-    )
-    for item in getattr(session, "evidence", []):
-        builder.add_result(item["result"], item.get("tool"))
-    report = builder.finalize(getattr(session, "last_answer", ""))
-    session.report = report
-    return report
+    return build_session_report(session, authorization, profile, tag)
 
 
 def _render_report(report: dict, mode: str) -> str:
-    return render_technician(report) if mode == "technician" else render_employee(report)
+    return render_report(report, mode)
 
 
 def _export_report(report: dict, mode: str, console: Console,
                    destination: Optional[str] = None, assume_yes: bool = False,
                    overwrite: bool = False) -> Optional[str]:
     try:
-        preview = build_preview(report, mode)
+        preview = export_preview(report, mode)
     except ExportError as exc:
         console.print(console.red(f"Cannot export: {exc}"))
         return None
@@ -340,8 +368,8 @@ def _export_report(report: dict, mode: str, console: Console,
         console.print("Export cancelled. Nothing was written.")
         return None
     try:
-        path = export_support_bundle(report, destination=destination, mode=mode,
-                                     consent=True, overwrite=overwrite, preview=preview)
+        path = write_support_bundle(report, mode, destination=destination,
+                                    overwrite=overwrite, preview=preview)
     except ExportError as exc:
         console.print(console.red(f"Cannot export: {exc}"))
         return None
@@ -623,6 +651,9 @@ def main(argv: Optional[list] = None) -> int:
     if raw_argv and raw_argv[0] == "export-report":
         return export_report_main(raw_argv[1:])
     args = _parse_args(raw_argv)
+    if getattr(args, "gui", False):
+        from .gui import main as gui_main
+        return gui_main([])
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")  # never crash on an odd console character
     console = Console(color=not args.plain)
@@ -766,21 +797,9 @@ def main(argv: Optional[list] = None) -> int:
         family = (profile.get("os") or {}).get("family")
         toolbox = None
         if tools_on:
-            tools = build_diagnostic_tools(family, mode=authorization.mode)
-            if changes_allowed:
-                tools += build_action_tools(family)
-            permissions = PermissionManager(
-                confirmer=console.confirm,
-                allow_changes=changes_allowed,
-                log=logbook,
-            )
-            context = ToolContext(
-                family=family or "",
-                asker=console.ask_menu,
-                allow_changes=changes_allowed,
-            )
-            toolbox = Toolbox(tools, context, permissions=permissions, log=logbook,
-                              verifier=VerificationRecorder(family or ""))
+            toolbox = build_toolbox(
+                family, authorization.mode, changes_allowed,
+                asker=console.ask_menu, confirmer=console.confirm, log=logbook)
 
         variant = "plain"
         if tools_on:

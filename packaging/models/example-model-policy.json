@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "enabled": false,
+  "catalog_path": "/etc/pcaid/model-catalog.json",
+  "trusted_keys": [
+    {
+      "key_id": "REPLACE_WITH_YOUR_KEY_ID",
+      "algorithm": "ed25519",
+      "public_key": "REPLACE_WITH_BASE64_ED25519_PUBLIC_KEY",
+      "not_before": "2026-01-01T00:00:00Z",
+      "not_after": "2028-01-01T00:00:00Z",
+      "revoked": false
+    }
+  ],
+  "allow_external_downloads": true,
+  "allow_offline_install": true,
+  "require_preinstallation": false,
+  "allow_user_model_selection": false,
+  "allow_endpoint_installation": true,
+  "require_admin_approval_for_updates": true,
+  "require_catalog_not_expired": true,
+  "minimum_catalog_version": ""
+}
