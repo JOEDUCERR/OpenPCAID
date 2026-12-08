@@ -20,14 +20,16 @@ small connection/DNS tests in the `check_network` tool; no data is sent. Managed
 model distribution only contacts the approved Ollama registry or an
 administrator-provided HTTPS artifact.
 
-> Status: Phase 3 complete (2026-12-07). Automated tests pass on Ubuntu
-> 24.04.4 with Python 3.12.3. The suite grew from 343 to **387 tests** (44 new
-> Phase 3 tests). Real Linux validation covered the frozen CLI/GUI/model-admin
-> bundles, a Debian `.deb` assembly, an offscreen desktop smoke test, the
-> Ed25519 catalog keygen/build/sign/verify round trip and tamper rejection.
-> Real Windows 11, macOS, production code signing/notarization, real desktop
-> interaction, real managed-model downloads and the Arch package are **not
-> tested** and are listed with exact commands in
+> Status: Phase 3 complete (2026-12-08). Automated tests pass on Arch Linux
+> with Python 3.14.10. The suite grew from 343 to **405 tests** (62 new Phase 3
+> tests). Real Linux validation covered the frozen CLI/GUI/model-admin bundles,
+> a Debian `.deb` assembly and content inspection with `dpkg-deb`, an Arch
+> `makepkg` build, an offscreen desktop smoke test, the Ed25519 catalog
+> keygen/build/sign/verify round trip, tamper rejection and administrator report
+> retention policies. Real Windows 11, macOS, production code
+> signing/notarization, real desktop interaction, real managed-model downloads
+> and a system-wide install/uninstall cycle are **not tested** and are listed
+> with exact commands in
 > [docs/PHASE3_VALIDATION.md](docs/PHASE3_VALIDATION.md). See
 > [Status and limitations](#status-and-limitations).
 >
@@ -37,7 +39,9 @@ administrator-provided HTTPS artifact.
 > explanation of every feature, check, failure path and model-selection rule,
 > read [explanation.md](explanation.md). User and IT guides are
 > [docs/PHASE3_USER_GUIDE.md](docs/PHASE3_USER_GUIDE.md) and
-> [docs/PHASE3_ADMIN_GUIDE.md](docs/PHASE3_ADMIN_GUIDE.md).
+> [docs/PHASE3_ADMIN_GUIDE.md](docs/PHASE3_ADMIN_GUIDE.md). The per-criterion
+> outcome table is in
+> [docs/PHASE3_ACCEPTANCE_REPORT.md](docs/PHASE3_ACCEPTANCE_REPORT.md).
 
 ---
 
@@ -103,6 +107,7 @@ Phase 3 adds PyInstaller bundles and native package workflows:
 | Platform | Build | Artifact |
 | --- | --- | --- |
 | Linux | `python packaging/build.py`, then `bash packaging/linux/build-deb.sh` | `.deb` |
+| Linux repository | `bash packaging/linux/build-apt-repo.sh` | signed or labeled-UNSIGNED APT metadata |
 | Windows | `python packaging\build.py`, then `packaging\windows\build-msix.ps1` | `.msix` |
 | macOS | `python packaging/build.py`, then `bash packaging/macos/build-pkg.sh` | `.app`, `.pkg`, `.dmg` |
 | Arch | `cd packaging/arch && makepkg -si` | source package |
@@ -110,10 +115,13 @@ Phase 3 adds PyInstaller bundles and native package workflows:
 The installers install pcaid only. They do **not** install Ollama, download a
 model, start a service, or delete reports, settings or the Ollama cache on
 uninstall. Signing uses real organisation credentials only; if none are
-configured, artifacts are clearly named `UNSIGNED`. See
+configured, artifacts are clearly named `UNSIGNED`. `packaging/release_manifest.py`
+records SHA-256 checksums, sizes and signing markers, and
+`--require-signed` fails when an artifact is unsigned or not notarized. See
 [packaging/README.md](packaging/README.md) and
 [docs/PHASE3_ADMIN_GUIDE.md](docs/PHASE3_ADMIN_GUIDE.md). Windows and macOS
-scripts have **not** been executed in this Linux workspace.
+scripts have **not** been executed in this Linux workspace; the Debian package
+was assembled and inspected but not system-installed here.
 
 ### Ollama
 
@@ -228,12 +236,14 @@ after explicit consent. `--list`, `--out PATH`, `--mode`, `--report-dir`,
   responsive.
 - **Reports** renders the employee summary, findings, technician view, evidence
   and actions for the current session.
-- **History** lists saved reports from `~/.pcaid/reports` with search, filters,
-  read-only viewing, export, delete and clear.
+- **History** lists saved reports from `~/.pcaid/reports` with text search,
+  category/result/mode/OS filters, optional From/To dates, read-only viewing,
+  export, delete and clear.
 - **Models** shows standalone or IT-managed model status and approval/licence
-  information.
+  information, with real byte progress for approved GGUF downloads.
 - **Settings** stores non-privileged preferences such as theme, preferred mode,
-  model preference and report retention.
+  model preference and report retention, and displays an administrator
+  history-policy state.
 
 Questions use an explicit dialog; closing it leaves the question unanswered.
 Changes show an exact preview with **Reject** as the default. Closing the
@@ -250,13 +260,20 @@ file name). It is not a database and is rebuilt from the report files whenever i
 is missing, corrupt or out of date.
 
 - Opening a report is read-only and runs no diagnostics.
-- Search and filters read metadata only.
+- Search and filters read metadata only, including optional date bounds.
+- The index is untrusted input: a tampered entry that points outside the
+  report folder is ignored and the index is rebuilt from real files.
 - Reports from a newer schema or damaged files are preserved and shown with a
   compatibility warning; they are not silently rewritten or deleted.
 - Delete requires confirmation and is confined to the report folder; **Clear
   all** requires typing `DELETE`.
 - Retention is opt-in and still requires confirmation. `0` keeps reports
   indefinitely.
+- An optional protected `/etc/pcaid/history-policy.json` (or
+  `%PROGRAMDATA%\pcaid\history-policy.json`) can set an administrator retention
+  period. Invalid or unsafe policies fail closed and delete nothing; automatic
+  deletion happens only when an administrator explicitly sets
+  `"auto_apply": true`.
 - Support-bundle export reuses the Phase 2 preview, consent, redaction,
   manifest, SHA-256 and owner-only permissions.
 - No conversation transcript is saved or retained automatically.
@@ -295,7 +312,8 @@ pcaid-model-admin validate        --catalog FILE
 pcaid-model-admin verify          --catalog FILE --policy POLICY
 pcaid-model-admin status          --json
 pcaid-model-admin install         --model ID [--allow-update]
-pcaid-model-admin prepare-offline --catalog FILE --model ID --out DIR
+pcaid-model-admin verify-artifact --catalog FILE --model ID --file ARTIFACT
+pcaid-model-admin prepare-offline --catalog FILE --model ID --out DIR [--policy POLICY]
 pcaid-model-admin policy-template --key-id ID --public-key BASE64
 ```
 
@@ -510,9 +528,9 @@ python -m unittest discover -s tests -v
 
 The suite uses a fake Ollama server, canned command output, and temporary
 folders. It does not need Ollama, a model, internet, or a display. It currently
-has **387 tests** and runs in about four seconds. The optional GUI tests are
-skipped automatically when PySide6 is not installed; with the `gui` extra they
-run under Qt's offscreen platform.
+has **405 tests** and runs in about three seconds. The optional GUI and signed-
+catalog tests are skipped automatically when PySide6 or cryptography is not
+installed; with the `gui,crypto` extras they run under Qt's offscreen platform.
 
 What is covered:
 
@@ -552,15 +570,20 @@ What is covered:
 - Phase 3 services: shared CLI/GUI engine against fake Ollama, report build,
   approved/unapproved model selection, managed-policy fail-closed,
 - history: index build/rebuild, corrupt and future-schema preservation,
-  search/filter without diagnostics, confirmed delete/clear/retention, path
-  containment and owner-only storage,
+  search/filter without diagnostics, date filters, confirmed
+  delete/clear/retention, tampered-index path containment, path-safe report ids
+  and owner-only storage,
+- history policy: valid/invalid/disabled protected policy, symlink rejection,
+  fail-closed handling and non-auto retention,
 - model catalog: Ed25519 round trip, tampering, unknown/revoked/expired keys,
-  catalog expiry and rollback, required licence/attribution, policy fail-closed,
+  catalog expiry and rollback, exact digest/SHA-256 and safe tag/id validation,
+  required licence/attribution, policy fail-closed, artifact verification,
 - model distribution: status/update states, digest mismatch without deletion,
   forbidden installation, platform/resource preflight, artifact hash/size,
 - desktop: page construction/navigation, employee/technician rendering, history
-  open without diagnostics, install blocking, safe default dialogs, optional
-  dependency fallback,
+  open without diagnostics, date filters, administrator retention display,
+  install blocking, GGUF byte progress, cooperative cancellation, safe default
+  dialogs, optional dependency fallback,
 - packaging assets: Python compile checks, shell syntax checks, PyInstaller
   bundles, Debian package assembly and signed-catalog demo (manual/CI).
 
@@ -614,14 +637,14 @@ the transcripts; the checks are a first filter, not a grade.
   successfully. This is a hardware/driver fault, not a pcaid defect. See
   `docs/PHASE1_VALIDATION.md` section 2.2.
 - Earlier prototype runs exercised the read-only checks and a real tool loop.
-  An Arch Linux run was recorded in the old notes but cannot be re-verified
-  from this workspace. Those runs predate the Phase 1 lifecycle change: the
+  Those historical notes predate the current build and cannot be re-verified
+  from this workspace. They also predate the Phase 1 lifecycle change: the
   current build never deletes a cached model and only unloads with `--unload`.
 
 **Phase 2 validation status:**
 
 - Automated: **343 tests passed at Phase 2 completion**; the current Phase 3
-  suite has **387 tests** on Ubuntu 24.04.4 with Python 3.12.3. See
+  suite has **405 tests** on Arch Linux with Python 3.14.10. See
   [docs/PHASE2_VALIDATION.md](docs/PHASE2_VALIDATION.md) for the exact Phase 2
   count, commands and matrix.
 - Real Linux diagnostics: all 13 Phase 2 diagnostic tools ran through the real
@@ -650,31 +673,40 @@ the transcripts; the checks are a first filter, not a grade.
 
 **Phase 3 validation status:**
 
-- Automated: **387 tests pass** on Ubuntu 24.04.4 with Python 3.12.3; one test
-  is skipped only in the GUI-enabled run because it exercises the
-  missing-PySide6 fallback. A core-only run skips the five optional desktop
-  tests, confirming the terminal package works without PySide6. The Phase 1/2
-  suite is unchanged apart from the version bump and a shared-engine
+- Automated: **405 tests pass** on Arch Linux with Python 3.14.10; one test is
+  skipped only in the GUI-enabled run because it exercises the missing-PySide6
+  fallback. A core-only run passes 405 tests with 25 skips: 9 desktop tests
+  (PySide6 absent) and 16 signed-catalog tests (cryptography absent). The
+  Phase 1/2 suite is unchanged apart from the version bump and a shared-engine
   integration test.
-- Frozen applications: PyInstaller 6.22.3 built the CLI, GUI and model-admin
-  bundles. The frozen CLI and admin `--help` exit 0; the frozen GUI started and
-  stayed running under the Qt offscreen platform.
-- Debian: `packaging/linux/build-deb.sh` built a 122 MB `pcaid_0.6.0_amd64`
-  package. It recommends Ollama instead of depending on it, contains no model
-  or Ollama binary, and has no deletion scripts. With no signing key it is
-  correctly labeled `_UNSIGNED.deb`.
+- Frozen applications: PyInstaller 6.22.3 built the CLI (38 MB), GUI (232 MB)
+  and model-admin (38 MB) bundles. The CLI/admin bundles exclude Qt; the frozen
+  CLI and admin `--help` exit 0; the frozen GUI started and stayed running under
+  the Qt offscreen platform.
+- Debian: `packaging/linux/build-deb.sh` built an 89 MB
+  `pcaid_0.6.0_amd64_UNSIGNED.deb` with the real `dpkg-deb` binary. It
+  recommends Ollama instead of depending on it, contains no model or Ollama
+  binary, and has no deletion scripts. With no signing key it is correctly
+  labeled `_UNSIGNED.deb`. It was inspected but not system-installed.
+- Arch: `makepkg` built `pcaid-0.6.0-1-x86_64.pkg.tar.zst` locally; the
+  extracted Python sources ran. It was not system-installed.
 - Desktop: the six pages construct and navigate, the history page opens a
-  temporary report without diagnostics, the Models page blocks installation
-  when policy forbids it, and ask/approval dialogs default to safe answers.
-  A real X11 run was blocked by missing Qt `xcb` system libraries on this host;
-  only the offscreen platform was exercised.
+  temporary report without diagnostics and supports date filters, the Models
+  page blocks installation when policy forbids it, GGUF byte progress is shown,
+  and ask/approval dialogs default to safe answers. Only the offscreen platform
+  was exercised; a real window-manager session was not.
 - Signed catalog: a disposable Ed25519 key completed keygen → build → sign →
   verify, and a post-signing edit was rejected. Unit tests also cover unknown,
-  revoked and expired keys, expired catalogs, rollback and invalid policies.
+  revoked and expired keys, expired catalogs, rollback, exact digest/tag
+  validation and invalid policies.
+- Report history: the index is rebuildable and treats its own records as
+  untrusted; traversal entries cannot escape the report folder. An optional
+  protected administrator history policy validates ownership/permissions and
+  fails closed; invalid policies delete nothing.
 - Real Windows/macOS packaging, production signing/notarization, real desktop
-  interaction, real registry digests, real GGUF import/backup/restore, the Arch
-  package and Python 3.13/3.14/3.15 remain **NOT TESTED/BLOCKED**. Exact
-  commands are in [docs/PHASE3_VALIDATION.md](docs/PHASE3_VALIDATION.md).
+  interaction, real registry digests, real GGUF import/backup/restore, system
+  install/uninstall cycles and Python 3.13/3.15 remain **NOT TESTED/BLOCKED**.
+  Exact commands are in [docs/PHASE3_VALIDATION.md](docs/PHASE3_VALIDATION.md).
 
 **Still waiting for a real-world check:**
 
@@ -769,6 +801,7 @@ docs/PHASE2_VALIDATION.md  Phase 2 diagnostics, reports, modes and verification
 docs/PHASE3_USER_GUIDE.md  employee desktop/history/models guide
 docs/PHASE3_ADMIN_GUIDE.md IT deployment, signing and model distribution guide
 docs/PHASE3_VALIDATION.md  Phase 3 test record and remaining gaps
+docs/PHASE3_ACCEPTANCE_REPORT.md  per-criterion PASS/FAIL/NOT TESTED/BLOCKED table
 pyproject.toml          optional pip install with gui/crypto extras
 packaging/              PyInstaller spec, native package scripts, CI, examples
 pcaid/
@@ -800,7 +833,7 @@ pcaid/
   logbook.py            readable + JSONL session log, permissions and retention
   privacy.py            sanitize personal data and secrets
   ui.py                 plain terminal menu/confirm helpers
-tests/                  387 tests + fake Ollama
+tests/                  405 tests + fake Ollama
 evals/                  realistic issues + runner
 install/                Phase 1 Linux/macOS and Windows source installers
 ```

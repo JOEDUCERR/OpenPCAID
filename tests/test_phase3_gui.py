@@ -87,6 +87,52 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(page.install.isEnabled())
         self.assertIn("preinstalled", page.summary.text().lower())
 
+    def test_settings_page_reflects_administrator_retention_policy(self):
+        from pcaid.gui import SettingsPage
+        page = SettingsPage({})
+        page.set_status({
+            "version": "0.6.0",
+            "history_policy": {
+                "active": True, "error": "", "path": "/etc/pcaid/history-policy.json",
+                "retention_days": 30, "auto_apply": False,
+            },
+        })
+        self.assertIn("30 day", page.policy_info.text())
+        self.assertIn("explicit confirmation", page.policy_info.text())
+        self.assertTrue(page.apply_policy_retention.isEnabled())
+        self.assertEqual(page.apply_policy_retention.property("retention_days"), 30)
+
+    def test_settings_page_disables_retention_when_policy_is_invalid(self):
+        from pcaid.gui import SettingsPage
+        page = SettingsPage({})
+        page.set_status({
+            "version": "0.6.0",
+            "history_policy": {"active": False, "error": "bad ownership",
+                               "retention_days": 30},
+        })
+        self.assertIn("FAILED VALIDATION", page.policy_info.text())
+        self.assertFalse(page.apply_policy_retention.isEnabled())
+
+    def test_model_install_progress_is_displayed_from_bytes(self):
+        from pcaid.gui import ModelsPage
+        page = ModelsPage()
+        page.set_install_progress({"completed": 50, "total": 100,
+                                   "status": "Verifying approved GGUF artifact"})
+        self.assertEqual(page.progress.maximum(), 100)
+        self.assertEqual(page.progress.value(), 50)
+        self.assertIn("Verifying", page.detail.text())
+
+    def test_diagnosis_worker_cancellation_is_cooperative(self):
+        from pcaid.gui import DiagnosisWorker
+        worker = DiagnosisWorker({"issue": "slow"})
+        worker.stop()
+        self.assertTrue(worker._cancel.is_set())
+        worker.submit("after stop")
+        # stop() enqueues a single sentinel; submit() must not add more work.
+        first = worker._queue.get_nowait()
+        self.assertIsNone(first)
+        self.assertTrue(worker._queue.empty())
+
     def test_ask_and_approval_dialogs_default_to_safe_answers(self):
         from pcaid.gui import ApprovalDialog, AskDialog
         ask = AskDialog("Which program?", ["Browser", "Mail"])

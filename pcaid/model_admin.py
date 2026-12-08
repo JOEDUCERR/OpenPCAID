@@ -176,12 +176,64 @@ def _cmd_install(args) -> int:
     return 0
 
 
+def _cmd_verify_artifact(args) -> int:
+    """Check a local artifact against the approved catalog entry."""
+    try:
+        catalog = load_catalog(args.catalog)
+    except CatalogError as exc:
+        print("Error:", exc, file=sys.stderr)
+        return 1
+    model = catalog.model(args.model)
+    if model is None:
+        print("Error: that model is not in the catalog.", file=sys.stderr)
+        return 1
+    target = Path(args.file).expanduser()
+    if not target.is_file():
+        print("Error: the artifact file does not exist.", file=sys.stderr)
+        return 1
+    size = target.stat().st_size
+    expected_size = int(model.get("size_bytes") or 0)
+    expected_sha = str(model.get("sha256") or "")
+    actual_sha = _sha256_file(target)
+    problems = []
+    if expected_sha and actual_sha.lower() != expected_sha.lower():
+        problems.append("SHA-256 does not match the signed catalog")
+    if expected_size and size != expected_size:
+        problems.append(
+            f"size {size} does not match the signed catalog ({expected_size})")
+    if problems:
+        print("ARTIFACT INVALID:", "; ".join(problems), file=sys.stderr)
+        return 1
+    print("Artifact matches the signed catalog.")
+    print("  model:  ", model.get("id"))
+    print("  sha256: ", actual_sha)
+    print("  size:   ", size)
+    return 0
+
+
 def _cmd_prepare_offline(args) -> int:
     try:
         catalog = load_catalog(args.catalog)
     except CatalogError as exc:
         print("Error:", exc, file=sys.stderr)
         return 1
+    if args.policy:
+        state = load_policy(args.policy)
+        if state.error:
+            print("POLICY INVALID:", state.error, file=sys.stderr)
+            return 1
+        if not state.active or not state.policy:
+            print("POLICY INACTIVE:", state.reason, file=sys.stderr)
+            return 1
+        try:
+            verify_catalog(catalog, state.policy)
+        except CatalogError as exc:
+            print("VERIFICATION FAILED:", exc, file=sys.stderr)
+            return 1
+        print("Signed catalog verified against the supplied policy.")
+    else:
+        print("Warning: no --policy supplied; only the catalog schema was checked.",
+              file=sys.stderr)
     model = catalog.model(args.model)
     if model is None:
         print("Error: that model is not in the catalog.", file=sys.stderr)
@@ -313,11 +365,20 @@ def build_parser() -> argparse.ArgumentParser:
     install.add_argument("--allow-update", action="store_true")
     install.set_defaults(func=_cmd_install)
 
+    artifact = sub.add_parser(
+        "verify-artifact", help="verify a GGUF artifact against the signed catalog")
+    artifact.add_argument("--catalog", required=True)
+    artifact.add_argument("--model", required=True)
+    artifact.add_argument("--file", required=True)
+    artifact.set_defaults(func=_cmd_verify_artifact)
+
     offline = sub.add_parser("prepare-offline",
                              help="prepare a GGUF artifact for offline installation")
     offline.add_argument("--catalog", required=True)
     offline.add_argument("--model", required=True)
     offline.add_argument("--out", required=True)
+    offline.add_argument("--policy", default="",
+                         help="verify the catalog against this protected policy")
     offline.set_defaults(func=_cmd_prepare_offline)
 
     template = sub.add_parser("policy-template", help="print a model policy template")

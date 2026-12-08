@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import stat
 import sys
 from dataclasses import dataclass, field
@@ -35,6 +36,13 @@ SIGNATURE_ALGORITHM = "ed25519"
 SUPPORTED_FORMATS = ("ollama_registry", "gguf")
 SUPPORTED_PLATFORMS = ("linux-amd64", "linux-arm64", "windows-amd64",
                        "darwin-amd64", "darwin-arm64")
+_DIGEST_RE = re.compile(r"^sha256:[0-9a-fA-F]{64}$")
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+# Ollama names may contain one registry/namespace slash and one optional tag.
+_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)?"
+                     r"(?::[A-Za-z0-9][A-Za-z0-9._-]*)?$")
+_CATALOG_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 class CatalogError(Exception):
@@ -303,6 +311,8 @@ def validate_catalog(data) -> list:
         errors.append(f"unsupported catalog schema (expected {CATALOG_SCHEMA_VERSION})")
     if not data.get("catalog_version"):
         errors.append("catalog_version is required")
+    elif not _CATALOG_VERSION_RE.match(str(data.get("catalog_version"))):
+        errors.append("catalog_version contains unsupported characters")
     if data.get("generated_at") and parse_time(data.get("generated_at")) is None:
         errors.append("generated_at is not a timestamp")
     if data.get("expires_at") and parse_time(data.get("expires_at")) is None:
@@ -323,6 +333,10 @@ def validate_catalog(data) -> list:
                 errors.append(f"{prefix}.{field} is required")
         model_id = str(model.get("id") or "")
         tag = str(model.get("ollama_tag") or "")
+        if not _MODEL_ID_RE.match(model_id):
+            errors.append(f"{prefix}.id contains unsupported characters")
+        if not _TAG_RE.match(tag) or ".." in tag:
+            errors.append(f"{prefix}.ollama_tag is not a safe Ollama model name")
         if model_id in seen_ids:
             errors.append(f"duplicate model id {model_id!r}")
         if tag in seen_tags:
@@ -347,11 +361,15 @@ def validate_catalog(data) -> list:
                     if platform not in SUPPORTED_PLATFORMS:
                         errors.append(f"{prefix} lists unsupported platform {platform!r}")
         if model.get("format") == "ollama_registry":
-            if not str(model.get("digest") or "").startswith("sha256:"):
-                errors.append(f"{prefix}.digest must be the exact sha256 digest for a registry model")
+            if not _DIGEST_RE.match(str(model.get("digest") or "")):
+                errors.append(
+                    f"{prefix}.digest must be the exact sha256:<64 hex> digest "
+                    "for a registry model")
         if model.get("format") == "gguf":
-            if not str(model.get("sha256") or ""):
-                errors.append(f"{prefix}.sha256 is required for a GGUF artifact")
+            if not _SHA256_RE.match(str(model.get("sha256") or "")):
+                errors.append(
+                    f"{prefix}.sha256 must be the exact 64-character SHA-256 "
+                    "of the GGUF artifact")
         source = model.get("source")
         if not isinstance(source, (str, dict)):
             errors.append(f"{prefix}.source must be a string or object")

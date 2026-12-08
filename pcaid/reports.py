@@ -24,8 +24,10 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from .privacy import sanitize
+from .secure_storage import atomic_write_text, secure_directory
 
 REPORT_SCHEMA_VERSION = "1.0"
+_REPORT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 SEVERITIES = ("INFO", "LOW", "MODERATE", "HIGH", "CRITICAL")
 CONFIDENCES = ("LOW", "MODERATE", "HIGH")
@@ -641,6 +643,17 @@ def _issue_category(issue: str) -> str:
     return "general"
 
 
+def safe_report_id(value) -> Optional[str]:
+    """Return a path-safe report id, or None when the value is not safe.
+
+    Report ids are generated as UUID hex strings. Restricting them here also
+    prevents a tampered report object from choosing a file name outside the
+    report folder when it is saved.
+    """
+    text = str(value or "")
+    return text if _REPORT_ID_RE.match(text) else None
+
+
 def validate_report(report: dict) -> list:
     """Return a list of schema problems. An empty list means valid."""
     errors = []
@@ -653,6 +666,10 @@ def validate_report(report: dict) -> list:
             errors.append(f"missing field: {key}")
     if report.get("schema_version") != REPORT_SCHEMA_VERSION:
         errors.append("unsupported report schema version")
+    if safe_report_id(report.get("report_id")) is None:
+        errors.append("report_id is missing or not path-safe")
+    if not isinstance(report.get("created_at"), str) or not report.get("created_at"):
+        errors.append("created_at must be a non-empty timestamp string")
     if report.get("final_outcome") not in OUTCOMES:
         errors.append("invalid final outcome")
     if report.get("mode") not in ("employee", "technician"):
@@ -721,31 +738,23 @@ def validate_report(report: dict) -> list:
 
 def save_report(report: dict, directory=None) -> str:
     """Write a sanitized report with restrictive permissions. Returns the path."""
-    import os
     from pathlib import Path
 
     if validate_report(report):
         raise ValueError("refusing to save an invalid report")
+    report_id = safe_report_id(report.get("report_id"))
+    if report_id is None:
+        raise ValueError("refusing to save a report with an unsafe report_id")
     folder = Path(directory).expanduser() if directory else Path.home() / ".pcaid" / "reports"
-    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    secure_directory(folder)
+    path = folder / f"report-{report_id[:12]}.json"
+    # Defence in depth: even with a validated id, never write outside the folder.
     try:
-        os.chmod(folder, 0o700)
-    except OSError:
-        pass
-    path = folder / f"report-{report['report_id'][:12]}.json"
+        path.resolve().relative_to(folder.resolve())
+    except (OSError, ValueError) as exc:
+        raise ValueError("refusing to save a report outside the report folder") from exc
     text = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True)
-    tmp = path.with_suffix(".tmp")
-    with open(tmp, "w", encoding="utf-8", errors="replace") as handle:
-        handle.write(text)
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp, path)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+    atomic_write_text(path, text)
     return str(path)
 
 

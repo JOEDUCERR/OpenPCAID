@@ -22,10 +22,10 @@ Supported targets:
 
 | Platform | Package | Notes |
 | --- | --- | --- |
-| Ubuntu/Debian | `.deb` | Built and inspected on Ubuntu 24.04 in this workspace |
+| Ubuntu/Debian | `.deb` | Built and inspected in this workspace with `dpkg-deb`; not installed system-wide |
 | Windows 10/11 | `.msix` | Workflow provided; not executable in this Linux workspace |
 | macOS 12+ | `.app`, `.pkg`, `.dmg` | Workflow provided; not executable in this Linux workspace |
-| Arch | source `PKGBUILD` | Community path, not part of the Phase 3 release workflow |
+| Arch | source `PKGBUILD` | Built with `makepkg` in this workspace; community source path |
 
 ## 2. Install, upgrade and remove
 
@@ -76,6 +76,7 @@ policy requires deletion, do it explicitly and document it.
 | --- | --- | --- |
 | Technician authorization | `/etc/pcaid/technician-policy.json` | `%PROGRAMDATA%\pcaid\technician-policy.json` |
 | Model policy | `/etc/pcaid/model-policy.json` | `%PROGRAMDATA%\pcaid\model-policy.json` |
+| Report retention policy (optional) | `/etc/pcaid/history-policy.json` | `%PROGRAMDATA%\pcaid\history-policy.json` |
 | Signed catalog (example) | `/etc/pcaid/model-catalog.json` | `%PROGRAMDATA%\pcaid\model-catalog.json` |
 | User reports | `~/.pcaid/reports` | `%USERPROFILE%\.pcaid\reports` |
 | User settings | `~/.pcaid/settings.json` | `%USERPROFILE%\.pcaid\settings.json` |
@@ -87,6 +88,7 @@ Test/enterprise override:
 ```sh
 export PCAID_TECHNICIAN_POLICY=/path/to/technician-policy.json
 export PCAID_MODEL_POLICY=/path/to/model-policy.json
+export PCAID_HISTORY_POLICY=/path/to/history-policy.json   # optional
 ```
 
 An override is still checked: it must not be a symlink, must be a regular file,
@@ -254,12 +256,15 @@ GGUF model:
 Rules enforced by the catalog validator:
 
 - schema `1.0`, non-empty `catalog_version`, optional ISO `expires_at`;
-- unique model `id` and `ollama_tag`;
+- unique, path-safe model `id` and a safe Ollama `ollama_tag` (no `..`, no
+  absolute paths, at most one namespace slash and one tag);
 - non-empty `display_name`, `license` and `attribution`;
 - licence values such as `unknown`, `unverified` or `tbd` are refused;
 - `redistribution_allowed: false` is refused;
-- registry models require a `sha256:` digest;
-- GGUF models require a SHA-256 and a local file or HTTPS source;
+- registry models require an exact `sha256:<64 lowercase/uppercase hex>`
+  digest; `sha256:` alone or a short value is rejected;
+- GGUF models require an exact 64-character SHA-256 and a local file or HTTPS
+  source;
 - HTTPS sources must use `https://`;
 - platform identifiers must be from the supported list.
 
@@ -285,6 +290,18 @@ pcaid-model-admin install --policy /etc/pcaid/model-policy.json \
   administrator removes them explicitly.
 - Installation is refused if policy disables endpoint installation or requires
   preinstallation.
+
+Before publishing or copying a GGUF artifact, verify it locally against the
+signed catalog:
+
+```sh
+pcaid-model-admin verify-artifact \
+  --catalog catalog-signed.json --model qwen-medium-gguf --file model.gguf
+```
+
+This checks both the SHA-256 and the declared size. `prepare-offline` also
+accepts `--policy` so the catalog signature is verified before any artifact is
+packaged.
 
 ### 5.7 Offline model preparation
 
@@ -343,6 +360,35 @@ Retention is opt-in and explicit. A positive `report_retention_days` in the
 employee's non-privileged settings does not silently delete anything; the
 user/GUI must apply retention and confirm. `0` keeps indefinitely.
 
+### 7.1 Administrator history policy (optional)
+
+An organisation can establish a protected retention policy at
+`/etc/pcaid/history-policy.json` (POSIX) or
+`%PROGRAMDATA%\pcaid\history-policy.json` (Windows). Schema:
+
+```json
+{
+  "schema_version": 1,
+  "enabled": true,
+  "retention_days": 365,
+  "auto_apply": false
+}
+```
+
+- The file must be a regular file, not a symlink, not group/other writable,
+  and owned by root (default POSIX location) or the current user (override).
+  The parent directory is checked too. Windows uses the protected ProgramData
+  location and an `icacls` check.
+- A missing file means "no retention policy", preserving Phase 2 behaviour.
+- A present but invalid, unsafe or unreadable file fails closed: the GUI shows
+  **FAILED VALIDATION** and performs no deletion.
+- `auto_apply: false` (recommended default) means retention runs only when the
+  user presses **Apply administrator retention** and confirms.
+- `auto_apply: true` is an explicit administrator decision. The GUI applies
+  that established policy once at startup and reports the number deleted.
+- pcaid never deletes reports merely because a clock advanced when no policy
+  authorises it. Backups remain the administrator's responsibility.
+
 Administrators should decide whether endpoint-local report retention is
 appropriate. pcaid does not upload reports and does not index them centrally.
 
@@ -397,6 +443,36 @@ Create the notary profile once with `xcrun notarytool store-credentials`.
 Artifacts are labeled `UNSIGNED` and/or `NOT NOTARIZED` when real credentials are
 missing.
 
+### Debian repository (optional)
+
+A single `.deb` checksum is not repository authentication. To build a flat APT
+repository whose metadata is signed by a real organisation key:
+
+```sh
+PCAID_APT_GPG_KEY=<key-id-or-fingerprint> \
+  bash packaging/linux/build-apt-repo.sh dist/packages
+```
+
+Without `PCAID_APT_GPG_KEY` the metadata is still generated for inspection but
+is labeled **UNSIGNED** and must not be added as a trusted `apt` source. The
+script writes `InRelease`, `Release.gpg`, `Packages` and a `pcaid.list.example`
+that uses `signed-by=`. It requires `dpkg-scanpackages` from `dpkg-dev`.
+
+### Release integrity manifest
+
+After building packages, generate a manifest that records each artifact's
+SHA-256, size, type and signing marker:
+
+```sh
+python3 packaging/release_manifest.py --folder dist/packages
+python3 packaging/release_manifest.py --folder dist/packages --require-signed
+```
+
+`--require-signed` exits non-zero if any artifact is marked UNSIGNED or not
+notarized. A SHA-256 checksum is explicitly recorded as a checksum, never as a
+signature. Signing status is derived only from artifact names and marker files;
+verify real signatures with the platform tool.
+
 ### Verification
 
 Every native script writes SHA-256 files. Verify signatures with the platform
@@ -426,10 +502,17 @@ release builds.
   workspace. They are workflows, not validated releases.
 - Production code signing, MSIX trust, Developer ID signing and notarization
   require real credentials and were not tested here.
-- The Arch PKGBUILD is a community source path and is not CI-built.
+- The Arch PKGBUILD builds locally but is a community source path and is not
+  CI-built. It excludes `__pycache__` and ships the Python sources, not the
+  frozen bundles.
 - Registry installation requires a real upstream digest; placeholder digests
-  in examples intentionally fail.
+  in examples intentionally fail. The example metadata now uses all-zero
+  digest values so the build/sign/verify walkthrough can run without pretending
+  an artifact was verified.
 - Real GGUF import through `ollama create` and backup/restore with a live
   Ollama instance were not run in this workspace.
 - Per-user report ACLs on Windows are best-effort in the current code; validate
   them on a real domain-joined or local Windows account.
+- The Debian package was assembled and inspected with `dpkg-deb` on an Arch
+  host; it was not installed or removed system-wide. A disposable Debian/Ubuntu
+  VM should still run the install/upgrade/uninstall cycle before release.

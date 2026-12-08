@@ -149,8 +149,8 @@ missing or corrupt, pcaid rebuilds it from the report files.
 ### Search and filter
 
 Search matches issue summaries and report IDs. Filters cover category, result,
-mode and operating system. Selecting a row previews the report; opening it is
-read-only and runs no diagnostics.
+mode and operating system, plus optional **From** and **To** dates. Selecting a
+row previews the report; opening it is read-only and runs no diagnostics.
 
 ### Compatibility warnings
 
@@ -181,6 +181,14 @@ preview before sharing it.
   reports older than this many days" and still requires explicit confirmation
   before anything is deleted.
 - `0` means keep indefinitely.
+- Your organisation may install a protected history policy. When it is valid,
+  Settings shows its retention period. If `auto_apply` is false (the default),
+  nothing is deleted until you press **Apply administrator retention**. If an
+  administrator deliberately set `"auto_apply": true`, pcaid applies that
+  established policy once when the app starts and reports how many expired
+  reports were removed.
+- An invalid or unsafe history policy is shown as **FAILED VALIDATION** and
+  causes no deletion at all.
 
 Opening a report never deletes, rewrites or migrates another report.
 

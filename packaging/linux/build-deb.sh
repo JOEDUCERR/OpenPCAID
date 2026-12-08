@@ -69,9 +69,24 @@ EOF
 cat > "$PKG/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
+# This script only inspects the environment. It never installs Ollama, never
+# downloads a model, never starts a service and never elevates.
 if ! command -v ollama >/dev/null 2>&1; then
     echo "pcaid: Ollama is not installed. pcaid does not install it automatically."
     echo "pcaid: Install Ollama from https://ollama.com/download, then start it."
+else
+    OLLAMA_VERSION=$(ollama --version 2>/dev/null || true)
+    echo "pcaid: Ollama detected ${OLLAMA_VERSION:-(version not reported)}"
+    if command -v systemctl >/dev/null 2>&1; then
+        if ! systemctl is-active --quiet ollama 2>/dev/null; then
+            echo "pcaid: The Ollama service is not active. Start it before launching pcaid."
+        fi
+    elif ! pgrep -x ollama >/dev/null 2>&1; then
+        echo "pcaid: The Ollama service does not appear to be running."
+    fi
+fi
+if [ -d /home ]; then
+    echo "pcaid: Existing reports and settings under user profiles are preserved."
 fi
 exit 0
 EOF
@@ -112,5 +127,8 @@ EOF
 fi
 
 (cd "$OUTDIR" && sha256sum "$(basename "$DEB")" > "$(basename "$DEB").sha256")
+if command -v python3 >/dev/null 2>&1; then
+    python3 "$ROOT/packaging/release_manifest.py" --folder "$OUTDIR" >/dev/null || true
+fi
 echo "Created: $DEB"
 echo "Signed:  $SIGNED"

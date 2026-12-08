@@ -54,13 +54,14 @@ explicit `y` from the user. pcaid never elevates itself.
 > technician policy and Python 3.13/3.14/3.15 have **not** been validated. See
 > `docs/PHASE2_VALIDATION.md`.
 >
-> Phase 3 was validated on the same Ubuntu host on 2026-12-07: the 387-test
-> suite passed, PyInstaller built all three frozen applications, the Debian
-> package assembled correctly, the desktop worked under Qt's offscreen
-> platform, and a disposable Ed25519 catalog completed keygen → build → sign →
-> verify with tampered data rejected. Windows, macOS, real signing/notarization,
-> real desktop interaction, real managed-model downloads and the Arch package
-> are **not** validated. See `docs/PHASE3_VALIDATION.md`.
+> Phase 3 was validated on Arch Linux on 2026-12-08: the 405-test suite passed,
+> PyInstaller built all three frozen applications, the Debian package assembled
+> and was inspected with `dpkg-deb`, `makepkg` built the Arch package, the
+> desktop worked under Qt's offscreen platform, and a disposable Ed25519 catalog
+> completed keygen → build → sign → verify with tampered data rejected. The
+> Debian package was not installed system-wide, and Windows, macOS, real
+> signing/notarization, real desktop interaction and real managed-model
+> downloads are **not** validated. See `docs/PHASE3_VALIDATION.md`.
 
 ---
 
@@ -514,8 +515,12 @@ permission manager, history store and support-bundle code as the terminal.
   after a stop.
 - **Reports** shows employee summary, findings, technician detail, evidence and
   actions for the current session.
-- **Models** and **Settings** show managed-model status and ordinary
-  preferences.
+- **History** adds optional From/To date bounds to the existing metadata
+  filters. A selection previews a saved report without running diagnostics.
+- **Models** shows managed-model status and real byte progress while an approved
+  GGUF artifact is downloaded and verified.
+- **Settings** shows ordinary preferences and the state of an optional
+  administrator report-retention policy.
 
 PySide6 is imported only by `gui.py`. The core package and the terminal work
 without it; `pcaid --gui` prints the install hint and exits if it is missing.
@@ -529,8 +534,12 @@ is a cache, not a database and not the source of truth.
 
 - If the index is missing, corrupt or stale, it is rebuilt from the report
   files.
+- The index is treated as untrusted input. An entry whose `file` is absolute,
+  contains `..` or path separators, or otherwise falls outside the report
+  folder is discarded and the index is rebuilt from real files.
 - Opening a report is read-only and runs no diagnostics.
-- Search and filters read the index, not the PC.
+- Search and filters read the index, not the PC. Filters cover text, category,
+  outcome, mode, OS and optional date bounds.
 - A damaged report or one written by a newer schema is preserved unchanged and
   shown with a compatibility warning. It is never silently rewritten, migrated
   or deleted.
@@ -538,6 +547,11 @@ is a cache, not a database and not the source of truth.
   Clear-all requires typing `DELETE`.
 - Retention is opt-in; a positive day count still requires confirmation. `0`
   keeps reports indefinitely.
+- An optional protected `history-policy.json` can set an administrator
+  retention period. A missing file preserves the old behaviour. A present but
+  invalid or unsafe file fails closed and deletes nothing. `auto_apply: false`
+  means the user must confirm; `auto_apply: true` applies the established policy
+  once at startup.
 - Export reuses the Phase 2 support-bundle preview, consent, redaction,
   manifest and SHA-256 mechanism. Nothing is uploaded.
 - Conversation text is not retained automatically, and opening history does not
@@ -548,10 +562,11 @@ is a cache, not a database and not the source of truth.
 Phase 3 adds PyInstaller bundles for the CLI, the GUI and the IT model tool, plus
 native package workflows:
 
-- Debian/Ubuntu `.deb`,
+- Debian/Ubuntu `.deb` and an optional APT repository whose metadata is signed
+  with a real organisation key or clearly labeled UNSIGNED,
 - Windows `.msix`,
 - macOS `.app`, `.pkg` and `.dmg`,
-- an Arch source `PKGBUILD` (community path).
+- an Arch source `PKGBUILD` (community path, built locally with `makepkg`).
 
 The installers install pcaid only. They do not install Ollama, download a
 model, start a service, create a privileged helper or delete user data. Removing
@@ -562,6 +577,12 @@ named `UNSIGNED` and carries a marker file. Windows signing uses an installed
 certificate thumbprint and never accepts or prints a password. macOS signing and
 notarization use real Developer ID identities and a `notarytool` keychain
 profile. Unsigned development artifacts are explicitly not release artifacts.
+
+`packaging/release_manifest.py` records each artifact's SHA-256, size, type and
+signing marker. It calls a checksum a checksum, not a signature, and
+`--require-signed` exits non-zero when an artifact is unsigned or not
+notarized. `packaging/linux/build-apt-repo.sh` signs repository metadata with a
+real GPG key or labels the repository UNSIGNED.
 
 ### 4.23 IT-managed model distribution
 
@@ -581,9 +602,11 @@ separate from the technician policy. The policy:
 The **catalog** is versioned JSON signed with Ed25519 from the `cryptography`
 package. Its signature covers canonical JSON (sorted keys, compact separators,
 UTF-8, signature member removed). Every model entry must declare an ID, display
-name, Ollama tag, format, verified `license` and `attribution`. Registry entries
-need an exact `sha256:` manifest digest; GGUF entries need a SHA-256 and a local
-file or HTTPS source. `redistribution_allowed: false` is refused.
+name, a path-safe Ollama tag, format, verified `license` and `attribution`.
+Registry entries need an exact `sha256:<64 hex>` manifest digest; GGUF entries
+need an exact 64-character SHA-256 and a local file or HTTPS source. A `sha256:`
+prefix without a full digest, an unsafe tag containing `..` or extra slashes, or
+a non-approved ID is rejected. `redistribution_allowed: false` is refused.
 
 At the endpoint pcaid:
 
@@ -599,9 +622,12 @@ At the endpoint pcaid:
 - never deletes a working model automatically.
 
 `pcaid-model-admin` provides `keygen`, `build`, `sign`, `validate`, `verify`,
-`status`, `install`, `prepare-offline` and `policy-template`. The private key is
-owner-only and stays on the IT signing machine. The tooling never prints or
-accepts a key password and never claims a signature it did not verify.
+`status`, `install`, `verify-artifact`, `prepare-offline` and
+`policy-template`. `verify-artifact` checks a local GGUF file's SHA-256 and size
+against the signed catalog; `prepare-offline --policy` verifies the catalog
+before packaging. The private key is owner-only and stays on the IT signing
+machine. The tooling never prints or accepts a key password and never claims a
+signature it did not verify.
 
 ---
 
@@ -1275,7 +1301,7 @@ The project itself contains:
 
 ```
 pcaid/              the program (core, CLI, optional GUI, history, model tooling)
-tests/              387 tests and a fake Ollama server
+tests/              405 tests and a fake Ollama server
 evals/              28 realistic issues and a real-model runner
 install/            Phase 1 Linux/macOS and Windows source installers
 packaging/          PyInstaller bundles, native package scripts, CI, examples
@@ -1295,7 +1321,7 @@ explanation.md      this file
 python3 -m unittest discover -s tests -v
 ```
 
-This currently runs **387 tests** in about four seconds. They use a fake Ollama
+This currently runs **405 tests** in about three seconds. They use a fake Ollama
 server, canned command output and temporary folders. No Ollama, model, internet
 connection or display is needed. With PySide6 installed, the optional GUI tests
 run under Qt's offscreen platform; without it they are skipped automatically.
@@ -1332,14 +1358,20 @@ Coverage includes:
 - menus, log sanitization, private file permissions and retention,
 - Phase 3 shared engine, approved/unapproved model selection and managed-policy
   fail-closed,
-- history index rebuild, corrupt/future-schema preservation, search/filter
-  without diagnostics, confirmed delete/clear/retention and path containment,
+- history index rebuild, corrupt/future-schema preservation, search/filter and
+  date bounds without diagnostics, confirmed delete/clear/retention, tampered
+  index containment, path-safe report IDs and owner-only storage,
+- administrator history policy: valid/invalid/disabled states, symlink
+  rejection, fail-closed behaviour and explicit versus automatic retention,
 - Ed25519 catalog keygen/build/sign/verify, tampering, unknown/revoked/expired
-  keys, expiry, rollback, licence/attribution and policy fail-closed,
+  keys, expiry, rollback, exact digest/SHA-256 and safe tag/ID validation,
+  licence/attribution, artifact verification and policy fail-closed,
 - managed model status/update states, digest mismatch without deletion,
   forbidden installation, platform/resource preflight and artifact hash checks,
-- desktop pages, report rendering, history opening, install blocking, safe
-  default ask/approval dialogs and optional dependency fallback.
+- desktop pages, report rendering, history opening, date filters, administrator
+  retention display, install blocking, GGUF byte progress, cooperative
+  cancellation, safe default ask/approval dialogs and optional dependency
+  fallback.
 
 One test runs a real disk check on the machine running the tests; everything
 else is fake or canned. Real hardware validation is tracked in
@@ -1390,7 +1422,8 @@ python3 -m pcaid.selector --explain  # why this model was chosen
   the `CUDA_VISIBLE_DEVICES=0` workaround loaded both 8B and 9B. That is a
   hardware/driver fault, not a pcaid result; a clean all-GPU PASS still needs a
   healthy machine or a reboot that clears the fault.
-- Python 3.13, 3.14 and 3.15 (only 3.12.3 was available locally).
+- Python 3.13 and 3.15 (the suite ran on 3.14.10 in this workspace; 3.12 was
+  used for the earlier Phase 2 validation).
 - Ollama versions older than 0.32.14 (version gating is fake-server tested).
 - Real model download/unload behavior on Windows and macOS. Model deletion is
   intentionally not tested because pcaid no longer deletes models.
@@ -1402,9 +1435,10 @@ python3 -m pcaid.selector --explain  # why this model was chosen
   `restart_print_spooler` is `privileged` and refused by design, so only its
   comparison logic is tested.
 - Phase 3 Windows and macOS packages: the MSIX and `.app`/`.pkg`/`.dmg` scripts
-  were reviewed but could not run on the Linux build host.
+  were reviewed but could not run on the Linux build host. The Debian `.deb`
+  was assembled and inspected with `dpkg-deb` but not system-installed.
 - Real desktop interaction: only the Qt offscreen platform was exercised. A real
-  X11 run was blocked by missing Qt `xcb` system libraries.
+  interactive X11/Wayland session was not run in this workspace.
 - Production code signing, MSIX trust, Debian repository signing, Apple
   Developer ID signing and notarization.
 - Real managed-model registry digest pulls and real GGUF
@@ -1412,8 +1446,8 @@ python3 -m pcaid.selector --explain  # why this model was chosen
   fake artifacts.
 - A real protected model policy installed under `/etc/pcaid` or
   `%PROGRAMDATA%\pcaid`, with real ownership and ACL checks.
-- The Arch `PKGBUILD` build, and installer install/uninstall cycles on disposable
-  VMs.
+- Installer install/uninstall cycles on disposable VMs. The Arch `PKGBUILD` was
+  built locally with `makepkg`, but not installed system-wide.
 
 **Known limitations:**
 

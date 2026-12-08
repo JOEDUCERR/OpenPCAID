@@ -383,6 +383,7 @@ if QT_AVAILABLE:
 
     class ModelInstallWorker(QThread):
         progress = Signal(str)
+        bytes_progress = Signal(dict)
         finished_ok = Signal(dict)
         failed = Signal(str)
 
@@ -393,14 +394,20 @@ if QT_AVAILABLE:
             self.policy_path = policy_path
             self.catalog_path = catalog_path
 
+        def _artifact_progress(self, done: int, total: int) -> None:
+            self.bytes_progress.emit({"completed": done, "total": total,
+                                      "status": "Verifying approved GGUF artifact"})
+
         def run(self):
             try:
                 from .model_distribution import ModelManager
                 manager = ModelManager(policy_path=self.policy_path,
                                        catalog_path=self.catalog_path,
-                                       status=self.progress.emit)
+                                       status=self.progress.emit,
+                                       download_progress=self.bytes_progress.emit)
                 manager.load_catalog()
-                result = manager.install(self.model_id, allow_update=False)
+                result = manager.install(self.model_id, allow_update=False,
+                                         progress=self._artifact_progress)
                 self.finished_ok.emit(result)
             except Exception as exc:
                 self.failed.emit(_friendly_error(exc))
@@ -1002,6 +1009,30 @@ if QT_AVAILABLE:
             refresh.clicked.connect(self.refresh)
             filters.addWidget(refresh)
             layout.addLayout(filters)
+            date_row = QHBoxLayout()
+            self.from_check = QCheckBox("From")
+            self.from_date = QDateEdit(QDate.currentDate().addYears(-5))
+            self.from_date.setCalendarPopup(True)
+            self.from_date.setDisplayFormat("dd MMM yyyy")
+            self.from_date.setEnabled(False)
+            self.from_check.toggled.connect(self.from_date.setEnabled)
+            self.from_check.toggled.connect(self._apply_filters)
+            self.from_date.dateChanged.connect(self._apply_filters)
+            self.to_check = QCheckBox("To")
+            self.to_date = QDateEdit(QDate.currentDate())
+            self.to_date.setCalendarPopup(True)
+            self.to_date.setDisplayFormat("dd MMM yyyy")
+            self.to_date.setEnabled(False)
+            self.to_check.toggled.connect(self.to_date.setEnabled)
+            self.to_check.toggled.connect(self._apply_filters)
+            self.to_date.dateChanged.connect(self._apply_filters)
+            clear_dates = QPushButton("Clear date filter")
+            clear_dates.clicked.connect(self._clear_dates)
+            for widget in (self.from_check, self.from_date,
+                           self.to_check, self.to_date, clear_dates):
+                date_row.addWidget(widget)
+            date_row.addStretch(1)
+            layout.addLayout(date_row)
             splitter = QSplitter(Qt.Vertical)
             self.table = QTableWidget(0, 7)
             self.table.setHorizontalHeaderLabels(
@@ -1063,6 +1094,11 @@ if QT_AVAILABLE:
             combo.setCurrentIndex(index if index >= 0 else 0)
             combo.blockSignals(False)
 
+        def _clear_dates(self):
+            self.from_check.setChecked(False)
+            self.to_check.setChecked(False)
+            self._apply_filters()
+
         def _apply_filters(self):
             entries = self.store.search(
                 query=self.search.text(),
@@ -1070,6 +1106,10 @@ if QT_AVAILABLE:
                 outcome=self.outcome.currentData() or "",
                 mode=self.mode.currentData() or "",
                 os_name=self.os_filter.currentData() or "",
+                date_from=(self.from_date.date().toString("yyyy-MM-dd")
+                           if self.from_check.isChecked() else ""),
+                date_to=(self.to_date.date().toString("yyyy-MM-dd")
+                         if self.to_check.isChecked() else ""),
             )
             self.table.setRowCount(len(entries))
             for row, entry in enumerate(entries):
@@ -1328,6 +1368,20 @@ if QT_AVAILABLE:
             self.progress.setRange(0, 0)
             self.detail.setText(text)
 
+        def set_install_progress(self, event: dict):
+            self.progress.setVisible(True)
+            total = event.get("total") or 0
+            completed = event.get("completed") or 0
+            status = event.get("status") or "Installing"
+            if total:
+                self.progress.setRange(0, 100)
+                self.progress.setValue(min(100, int(100 * completed / total)))
+                self.detail.setText(
+                    f"{status}: {_format_bytes(completed)} / {_format_bytes(total)}")
+            else:
+                self.progress.setRange(0, 0)
+                self.detail.setText(str(status))
+
         def install_done(self, result: dict):
             self.progress.setVisible(False)
             self.detail.setText(result.get("message") or "Installation finished.")
@@ -1387,11 +1441,20 @@ if QT_AVAILABLE:
                 lambda: self.open_path.emit(str(Path.home() / ".pcaid" / "logs")))
             self.apply_retention = QPushButton("Apply retention now")
             self.apply_retention.clicked.connect(self._retention)
+            self.apply_policy_retention = QPushButton(
+                "Apply administrator retention")
+            self.apply_policy_retention.setEnabled(False)
+            self.apply_policy_retention.clicked.connect(self._retention_policy)
             buttons.addWidget(open_reports)
             buttons.addWidget(open_logs)
             buttons.addWidget(self.apply_retention)
+            buttons.addWidget(self.apply_policy_retention)
             buttons.addStretch(1)
             storage_layout.addLayout(buttons)
+            self.policy_info = QLabel("No administrator retention policy is installed.")
+            self.policy_info.setWordWrap(True)
+            self.policy_info.setObjectName("subtle")
+            storage_layout.addWidget(self.policy_info)
             layout.addWidget(storage_box)
             model_box = QGroupBox("Model and policy information")
             model_layout = QVBoxLayout(model_box)
@@ -1440,6 +1503,12 @@ if QT_AVAILABLE:
                 return
             self.retention_requested.emit(days)
 
+        def _retention_policy(self):
+            days = int(self.apply_policy_retention.property("retention_days") or 0)
+            if days <= 0:
+                return
+            self.retention_requested.emit(days)
+
         def set_status(self, view: dict):
             auth = view.get("authorization") or {}
             mode = auth.get("mode") or "employee"
@@ -1473,6 +1542,29 @@ if QT_AVAILABLE:
                     f"{info.get('report_files', 0)} saved report(s). Location: "
                     f"{info.get('directory')}.\nOwner-only storage: "
                     f"{'0700 directory / 0600 files' if os.name != 'nt' else 'Windows user ACL (best effort)'}.")
+            policy = view.get("history_policy") or {}
+            if policy.get("error"):
+                self.policy_info.setText(
+                    "Administrator retention policy: FAILED VALIDATION. "
+                    + str(policy.get("error"))
+                    + "\nNo automatic deletion is performed while the policy is invalid.")
+                self.apply_policy_retention.setEnabled(False)
+                self.apply_policy_retention.setProperty("retention_days", 0)
+            elif policy.get("active"):
+                days = int(policy.get("retention_days") or 0)
+                auto = "on startup (established policy)" if policy.get("auto_apply") else \
+                    "only after explicit confirmation"
+                self.policy_info.setText(
+                    f"Administrator retention policy: {days} day(s), applied {auto}.\n"
+                    f"Policy: {policy.get('path') or 'protected path'}")
+                self.apply_policy_retention.setProperty("retention_days", days)
+                self.apply_policy_retention.setEnabled(days > 0)
+            else:
+                self.policy_info.setText(
+                    "No administrator retention policy is installed. "
+                    "Reports are kept until the user deletes them explicitly.")
+                self.apply_policy_retention.setEnabled(False)
+                self.apply_policy_retention.setProperty("retention_days", 0)
 
         def update_storage(self, info: dict):
             self.storage.setText(
@@ -1495,6 +1587,8 @@ if QT_AVAILABLE:
             self.version = __version__
             self.settings = load_settings()
             self.history = HistoryStore()
+            self.history_policy = None
+            self._retention_checked = False
             self.current_report = None
             self.worker: Optional[DiagnosisWorker] = None
             self.status_worker: Optional[StatusWorker] = None
@@ -1641,6 +1735,21 @@ if QT_AVAILABLE:
             view = dict(view or {})
             view["version"] = self.version
             view["history_info"] = self.history.storage_info()
+            try:
+                from .history_policy import load_policy
+                state = load_policy()
+                self.history_policy = state
+                view["history_policy"] = {
+                    "active": state.active,
+                    "error": state.error or "",
+                    "path": state.path or "",
+                    "retention_days": state.retention_days,
+                    "auto_apply": state.auto_apply,
+                    "reason": state.reason,
+                }
+            except Exception as exc:
+                view["history_policy"] = {"active": False,
+                                          "error": _friendly_error(exc)}
             self.model_view = view.get("model_view") or {}
             self.home.set_status(view)
             self.models_page.set_status(self.model_view)
@@ -1660,6 +1769,7 @@ if QT_AVAILABLE:
                 view.get("selected_model_name") or view.get("selected_model") or "none"))
             self.ready_status.setText("Ready" if view.get("ok") else "Needs attention")
             self._refresh_history()
+            self._apply_admin_retention_once()
             self.status_worker = None
 
         def _refresh_history(self):
@@ -1672,6 +1782,35 @@ if QT_AVAILABLE:
                 self.settings_page.update_storage(self.history.storage_info())
             except Exception:
                 pass
+
+        def _apply_admin_retention_once(self):
+            """Apply a protected auto_apply policy once per app start.
+
+            A present but invalid policy never deletes anything. If auto_apply
+            is false (the default), only the explicit button applies retention.
+            """
+            if self._retention_checked:
+                return
+            self._retention_checked = True
+            state = self.history_policy
+            if state is None or not getattr(state, "active", False) \
+                    or getattr(state, "error", None):
+                return
+            if not getattr(state, "auto_apply", False):
+                return
+            days = int(getattr(state, "retention_days", 0) or 0)
+            if days <= 0:
+                return
+            try:
+                candidates = self.history.retention_candidates(days)
+                if not candidates:
+                    return
+                deleted = self.history.apply_retention(days, confirm=True)
+                self.ready_status.setText(
+                    f"Retention policy applied: {deleted} report(s) expired")
+                self._refresh_history()
+            except Exception as exc:
+                self.ready_status.setText("Retention policy failed: " + _friendly_error(exc))
 
         # -- diagnosis ---------------------------------------------------
 
@@ -1852,6 +1991,8 @@ if QT_AVAILABLE:
             self.models_page.set_installing(f"Installing approved model {model_id}...")
             self.install_worker = ModelInstallWorker(model_id)
             self.install_worker.progress.connect(self.models_page.set_installing)
+            self.install_worker.bytes_progress.connect(
+                self.models_page.set_install_progress)
             self.install_worker.finished_ok.connect(self._install_done)
             self.install_worker.failed.connect(self._install_failed)
             self.install_worker.finished.connect(self.install_worker.deleteLater)

@@ -21,9 +21,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
-import stat
-import sys
 import time
 from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta, timezone
@@ -32,6 +29,8 @@ from typing import Iterable, Optional
 
 from .reports import (REPORT_SCHEMA_VERSION, load_report, render_employee,
                       render_technician, validate_report)
+from .secure_storage import (atomic_write_text, directory_mode,
+                             secure_directory)
 from .support_bundle import (ExportError, build_preview, export_support_bundle)
 
 INDEX_SCHEMA_VERSION = 1
@@ -68,10 +67,11 @@ class HistoryEntry:
     @classmethod
     def from_index(cls, data: dict, folder: Path) -> "HistoryEntry":
         file = str(data.get("file") or "")
+        safe = _valid_report_filename(file)
         return cls(
-            report_id=str(data.get("report_id") or ""),
-            file=file,
-            path=str(folder / file) if file else "",
+            report_id=str(data.get("report_id") or "") if safe else "",
+            file=file if safe else "",
+            path=str(folder / file) if safe else "",
             created_at=str(data.get("created_at") or ""),
             issue_summary=str(data.get("issue_summary") or ""),
             category=str(data.get("category") or "general"),
@@ -87,47 +87,22 @@ class HistoryEntry:
 
 
 def _ensure_private_dir(path: Path) -> None:
-    try:
-        path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    except OSError:
-        pass
-    if os.name != "nt":
-        try:
-            os.chmod(path, 0o700)
-        except OSError:
-            pass
-
-
-def _private_file(path: Path) -> None:
-    if os.name == "nt":
-        # Reports are already user-owned. Tighten the ACL best-effort without
-        # making a failure fatal; full Windows ACL validation is documented as
-        # a remaining hardware test.
-        try:
-            import subprocess
-            user = os.environ.get("USERNAME")
-            if user:
-                subprocess.run(["icacls", str(path), "/inheritance:r",
-                                "/grant:r", f"{user}:F"],
-                               capture_output=True, text=True, timeout=10,
-                               shell=False, stdin=subprocess.DEVNULL)
-        except (OSError, subprocess.SubprocessError, ValueError):
-            pass
-        return
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+    secure_directory(path)
 
 
 def _atomic_write(path: Path, text: str) -> None:
-    _ensure_private_dir(path.parent)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    with open(temporary, "w", encoding="utf-8", errors="replace") as handle:
-        handle.write(text)
-    _private_file(temporary)
-    os.replace(temporary, path)
-    _private_file(path)
+    atomic_write_text(path, text)
+
+
+def _valid_report_filename(name: str) -> bool:
+    """Only a plain ``report-*.json`` name from the report folder is trusted."""
+    if not name or name != Path(name).name:
+        return False
+    if not name.startswith("report-") or not name.endswith(".json"):
+        return False
+    if ".." in Path(name).parts or "/" in name or "\\" in name:
+        return False
+    return True
 
 
 def _parse_time(value: str) -> Optional[datetime]:
@@ -169,18 +144,14 @@ class HistoryStore:
                 total += path.stat().st_size
             except OSError:
                 pass
-        mode = ""
-        if self.folder.exists() and os.name != "nt":
-            try:
-                mode = oct(stat.S_IMODE(self.folder.stat().st_mode))
-            except OSError:
-                pass
+        mode = directory_mode(self.folder) if self.folder.exists() else ""
         return {
             "directory": str(self.folder),
             "report_files": len(files),
             "indexed": len(self._entries),
             "total_bytes": total,
             "directory_mode": mode,
+            "owner_only": (mode == "0o700") if os.name != "nt" else None,
             "index": str(self.index_path),
         }
 
@@ -258,16 +229,25 @@ class HistoryStore:
         _ensure_private_dir(folder)
         index = self._read_index()
         previous = {}
+        changed = index is None
         if index is not None:
             for raw in index.get("reports") or []:
-                if isinstance(raw, dict):
-                    entry = HistoryEntry.from_index(raw, folder)
-                    previous[entry.file] = entry
+                if not isinstance(raw, dict):
+                    changed = True
+                    continue
+                name = str(raw.get("file") or "")
+                if not _valid_report_filename(name):
+                    # A corrupt or tampered index must never make the browser
+                    # read a path outside the report folder. Drop the record;
+                    # the folder scan below rebuilds everything.
+                    changed = True
+                    continue
+                entry = HistoryEntry.from_index(raw, folder)
+                previous[entry.file] = entry
         files = sorted(folder.glob(REPORT_GLOB)) if folder.is_dir() else []
         entries = {}
-        changed = index is None
         for path in files:
-            if not path.is_file():
+            if not path.is_file() or not _valid_report_filename(path.name):
                 continue
             old = previous.get(path.name)
             entry = self._entry_from_file(path, old)
@@ -335,8 +315,9 @@ class HistoryStore:
             raise HistoryError("That report is no longer in the history.")
         if not entry.valid:
             raise HistoryError(entry.error or "This report cannot be read safely.")
+        path = self._safe_path(entry)
         try:
-            return load_report(entry.path)
+            return load_report(str(path))
         except (OSError, ValueError) as exc:
             raise HistoryError("The report file could not be read: " + str(exc)[:200]) from exc
 

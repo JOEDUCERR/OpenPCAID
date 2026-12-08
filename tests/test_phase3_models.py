@@ -12,6 +12,12 @@ from pcaid.model_catalog import (CatalogError, build_catalog, generate_keypair,
                                  load_policy, parse_catalog, policy_for_public_key,
                                  sign_catalog, trusted_key, validate_catalog,
                                  validate_policy, verify_catalog)
+
+try:  # cryptography is an optional extra; the core suite must still run.
+    import cryptography  # noqa: F401
+    CRYPTO_AVAILABLE = True
+except ImportError:  # pragma: no cover - exercised in the core-only run
+    CRYPTO_AVAILABLE = False
 from pcaid.model_distribution import (DistributionError, ModelManager,
                                       _copy_artifact, _digest_matches,
                                       _download_artifact, _sha256_file)
@@ -42,6 +48,7 @@ def model_entry(**overrides):
     return entry
 
 
+@unittest.skipUnless(CRYPTO_AVAILABLE, "cryptography is not installed")
 class KeyAndPolicyTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -121,6 +128,33 @@ class KeyAndPolicyTests(unittest.TestCase):
         wrong["schema_version"] = 99
         self.assertTrue(validate_policy(wrong))
 
+    def test_catalog_rejects_malformed_digests_tags_and_ids(self):
+        base = {"schema_version": "1.0", "catalog_version": "1",
+                "models": [model_entry()]}
+        self.assertEqual(validate_catalog(base), [])
+        for bad in ("sha256:", "sha256:abc", "md5:" + "a" * 64, "a" * 64,
+                    "sha256:" + "z" * 64):
+            candidate = {"schema_version": "1.0", "catalog_version": "1",
+                         "models": [model_entry(digest=bad)]}
+            self.assertTrue(validate_catalog(candidate), bad)
+        for bad_tag in ("../evil", "a/../b", "-starts-with-dash",
+                        "tag with space", "tag:bad/name/extra"):
+            candidate = {"schema_version": "1.0", "catalog_version": "1",
+                         "models": [model_entry(ollama_tag=bad_tag)]}
+            self.assertTrue(validate_catalog(candidate), bad_tag)
+        for bad_id in ("../id", "id/with/slash", "id with space", ""):
+            candidate = {"schema_version": "1.0", "catalog_version": "1",
+                         "models": [model_entry(id=bad_id)]}
+            self.assertTrue(validate_catalog(candidate), bad_id)
+        gguf = model_entry(id="gguf-model", ollama_tag="pcaid/gguf:q4",
+                           format="gguf", sha256="abc",
+                           source={"type": "file", "path": "/tmp/model.gguf"})
+        candidate = {"schema_version": "1.0", "catalog_version": "1",
+                     "models": [gguf]}
+        self.assertTrue(validate_catalog(candidate))
+        gguf["sha256"] = "f" * 64
+        self.assertEqual(validate_catalog(candidate), [])
+
     def test_license_and_attribution_are_required(self):
         self.assertTrue(validate_catalog({"schema_version": "1.0",
                                           "catalog_version": "1",
@@ -168,6 +202,40 @@ class KeyAndPolicyTests(unittest.TestCase):
                 ["verify", "--catalog", str(signed), "--policy", str(policy_path)]), 0)
         self.assertTrue((workdir / "signed.json").is_file())
 
+    def test_admin_verify_artifact_checks_hash_and_size(self):
+        workdir = self.folder / "artifact"
+        workdir.mkdir()
+        os.chmod(workdir, 0o700)
+        private = workdir / "key.pem"
+        public = workdir / "key.pub"
+        result = generate_keypair(str(private), str(public), "artifact-key")
+        artifact = workdir / "model.gguf"
+        artifact.write_bytes(b"pretend gguf data" * 100)
+        sha = _sha256_file(artifact)
+        entry = model_entry(id="gguf-model", ollama_tag="pcaid/gguf:q4",
+                            format="gguf", sha256=sha,
+                            size_bytes=artifact.stat().st_size,
+                            source={"type": "file", "path": str(artifact)})
+        catalog = build_catalog([entry], "2026.12.01")
+        signed = sign_catalog(catalog, private.read_bytes(), "artifact-key")
+        signed_path = workdir / "catalog.json"
+        signed_path.write_text(json.dumps(signed), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(model_admin.main(
+                ["verify-artifact", "--catalog", str(signed_path),
+                 "--model", "gguf-model", "--file", str(artifact)]), 0)
+        wrong = workdir / "wrong.gguf"
+        wrong.write_bytes(b"different")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(model_admin.main(
+                ["verify-artifact", "--catalog", str(signed_path),
+                 "--model", "gguf-model", "--file", str(wrong)]), 1)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(model_admin.main(
+                ["verify-artifact", "--catalog", str(signed_path),
+                 "--model", "missing-model", "--file", str(artifact)]), 1)
+        self.assertEqual(result["key_id"], "artifact-key")
+
 
 class FakeClient:
     def __init__(self, details=None, pull_digest=None):
@@ -187,6 +255,7 @@ class FakeClient:
         self.details[tag] = {"digest": self.pull_digest or DIGEST}
 
 
+@unittest.skipUnless(CRYPTO_AVAILABLE, "cryptography is not installed")
 class DistributionTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

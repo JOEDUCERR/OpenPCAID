@@ -24,6 +24,9 @@ package() {
   local root="$startdir/../.."
   install -d "$pkgdir/usr/lib/pcaid" "$pkgdir/usr/bin"
   cp -a "$root/pcaid" "$pkgdir/usr/lib/pcaid/pcaid"
+  find "$pkgdir/usr/lib/pcaid/pcaid" -type d -name '__pycache__' \
+      -prune -exec rm -rf {} +
+  find "$pkgdir/usr/lib/pcaid/pcaid" -type f -name '*.py[co]' -delete
   cp -a "$root/pyproject.toml" "$root/README.md" "$pkgdir/usr/lib/pcaid/"
   install -d "$pkgdir/usr/lib/pcaid/packaging/icons"
   cp "$root/packaging/icons/pcaid.svg" "$pkgdir/usr/lib/pcaid/packaging/icons/"

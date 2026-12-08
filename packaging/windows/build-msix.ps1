@@ -51,6 +51,22 @@ foreach ($App in @("pcaid", "pcaid-gui", "pcaid-model-admin")) {
 if (Test-Path $Layout) { Remove-Item -Recurse -Force $Layout }
 New-Item -ItemType Directory -Force -Path $Layout | Out-Null
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+
+# Sign the executable components first when a real certificate is configured.
+# The MSIX signature covers the package, but Authenticode signatures on the
+# executables let endpoint controls verify the inner binaries as well.
+if ($env:PCAID_WINDOWS_CERT_THUMBPRINT) {
+    $SignTool = Get-Command "signtool.exe" -ErrorAction SilentlyContinue
+    if (-not $SignTool) { Fail "signtool.exe was not found; cannot sign the executables." }
+    foreach ($App in @("pcaid", "pcaid-gui", "pcaid-model-admin")) {
+        $Exe = Join-Path $Dist "$App\$App.exe"
+        & $SignTool.Source sign /fd SHA256 /sha1 $env:PCAID_WINDOWS_CERT_THUMBPRINT /tr $TimestampUrl /td SHA256 $Exe
+        if ($LASTEXITCODE -ne 0) { Fail "signtool sign failed for $Exe" }
+        & $SignTool.Source verify /pa /all $Exe
+        if ($LASTEXITCODE -ne 0) { Fail "signtool verify failed for $Exe" }
+    }
+}
+
 foreach ($App in @("pcaid", "pcaid-gui", "pcaid-model-admin")) {
     Copy-Item -Recurse -Force (Join-Path $Dist $App) (Join-Path $Layout $App)
 }

@@ -26,6 +26,7 @@ development bundles, not signed installers.
 | Platform | Script | Artifact |
 | --- | --- | --- |
 | Ubuntu/Debian | `packaging/linux/build-deb.sh` | `.deb` |
+| Ubuntu/Debian repository | `packaging/linux/build-apt-repo.sh` | signed or labeled-UNSIGNED APT metadata |
 | Windows 10/11 | `packaging/windows/build-msix.ps1` | `.msix` |
 | macOS | `packaging/macos/build-pkg.sh` | `.app`, `.pkg`, `.dmg` |
 | Arch (community source package) | `packaging/arch/PKGBUILD` | local `makepkg` build |
@@ -50,6 +51,17 @@ PCAID_DEBSIGN_KEY=<gpg-key-id> bash packaging/linux/build-deb.sh
 Without that, the file name ends in `_UNSIGNED.deb` and a marker is written.
 This is package-level signing; use your organisation's repository signing for
 release distribution.
+
+To build flat repository metadata signed with a real GPG key:
+
+```sh
+PCAID_APT_GPG_KEY=<key-id-or-fingerprint> \
+  bash packaging/linux/build-apt-repo.sh dist/packages
+```
+
+Without a key the repository metadata is generated for inspection but labeled
+**UNSIGNED** and must not be added as a trusted `apt` source. The script needs
+`dpkg-scanpackages` from `dpkg-dev`.
 
 ### Windows MSIX
 
@@ -90,12 +102,23 @@ notarization.
 
 `packaging/arch/PKGBUILD` builds from a local checkout and installs source plus
 launcher scripts; it is not part of the automated Phase 3 release workflow.
-Arch is not one of the platforms validated in `docs/PHASE3_VALIDATION.md`.
+The package was built locally with `makepkg` and the extracted sources were
+smoke-tested, but it was not installed system-wide. See
+`docs/PHASE3_VALIDATION.md`.
 
 ## Verification
 
-Each native script writes a SHA-256 file next to the artifact. Verify a release
-with the organisation's expected signature:
+Each native script writes a SHA-256 file next to the artifact. Generate a
+release-integrity manifest that records sizes, checksums and signing markers:
+
+```sh
+python3 packaging/release_manifest.py --folder dist/packages
+python3 packaging/release_manifest.py --folder dist/packages --require-signed
+```
+
+`--require-signed` exits non-zero when an artifact is marked `UNSIGNED` or not
+notarized. A checksum is not a signature. Verify a release with the
+organisation's expected signature:
 
 ```sh
 # Linux (only if the repository signed the package)

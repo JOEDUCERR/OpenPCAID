@@ -19,6 +19,12 @@ targets = [
 ]
 
 for name, script, console in targets:
+    # Only the desktop bundle needs the Qt toolkit. The CLI and admin tools
+    # keep the optional --gui path importable but report the missing optional
+    # dependency instead of shipping a second copy of Qt.
+    excludes = ["tkinter"]
+    if name != "pcaid-gui":
+        excludes += ["PySide6", "shiboken6"]
     analysis = Analysis(
         [str(script)],
         pathex=[str(ROOT)],
@@ -27,7 +33,7 @@ for name, script, console in targets:
         hiddenimports=[],
         hookspath=[],
         runtime_hooks=[],
-        excludes=["tkinter"],
+        excludes=excludes,
         noarchive=False,
     )
     pyz = PYZ(analysis.pure)

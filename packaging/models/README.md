@@ -1,9 +1,11 @@
 # IT-managed model distribution
 
 The files here are **templates**, not trusted production data. The example
-public key and digest values are placeholders. A policy with an invalid key or
-a catalog with a wrong digest fails closed: pcaid will not install or run a
-managed model.
+public key and digest values are placeholders. The example metadata uses
+all-zero digest values so that the documented `build`/`sign`/`verify` walkthrough
+can run without pretending a real artifact was verified; those values can never
+match a real download. A policy with an invalid key or a catalog with a wrong
+digest fails closed: pcaid will not install or run a managed model.
 
 ## What is trusted
 
