@@ -502,7 +502,9 @@ permission manager, history store and support-bundle code as the terminal.
 - **Diagnosis** runs the engine in a background thread, so the window stays
   responsive. The progress table is event-driven: a row appears when a tool
   actually starts and is marked finished only after the result returns, with the
-  measured duration.
+  measured duration. The conversation panel shows only the user-facing answer;
+  raw thinking-channel text is never appended, and thinking activity is shown
+  only as a neutral `Analyzing...` status.
 - **Questions** use a dialog with the model's options or a typed answer.
   Closing the dialog leaves the question unanswered; the GUI does not invent an
   answer.

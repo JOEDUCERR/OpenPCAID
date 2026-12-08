@@ -174,7 +174,7 @@ tests/
   test_diagnostics.py, test_reports.py, test_verification.py,
   test_support_bundle.py, test_modes.py,
   test_phase3_history.py, test_phase3_models.py, test_phase3_services.py,
-  test_phase3_gui.py
+  test_phase3_gui.py, test_gui_thinking.py
 evals/
   cases.json         # 28 realistic issues
   run_evals.py       # real-model harness
@@ -211,7 +211,7 @@ Commands (from the project root):
   `--report-dir`, `--yes`, `--overwrite`, `--plain`
 - `python -m pcaid.profiler` (summary), `--json`, `--no-network`
 - `python -m pcaid.selector` (probe this PC, auto), `--light`, `--heavy`, `--ctx N`, `--table`, `--profile FILE`
-- `python -m unittest discover -s tests -v` (405 tests, about three seconds)
+- `python -m unittest discover -s tests -v` (413 tests, about four seconds)
 - `python -m evals.run_evals --model qwen3.5:4b` (real model required)
 
 ## 6. Selector rules (current)
@@ -552,6 +552,21 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
 
 ## 12. Log (newest first)
 
+- **2026-12-08 (GUI thinking-output fix)**: Fixed the desktop diagnosis panel
+  showing raw thinking-channel chunks as `[thinking] ...` words. `gui.py` now
+  keeps stream channels separate: thinking only updates a neutral
+  `Analyzing...` status, normal assistant content is still streamed verbatim,
+  and tool/progress/completion events keep their existing signals. Model
+  reasoning is not disabled. Raw thinking was already excluded from the
+  session's stored answer; new regression tests confirm it also stays out of
+  saved reports, history and support bundles. Added `tests/test_gui_thinking.py`
+  (8 tests: multiple thinking chunks, normal content, mixed sequence, tool
+  calls, popup questions, completion, cancelled sessions and persistence) using
+  deterministic fake streams and the fake Ollama server. Full suite: **413
+  tests pass** (1 PySide6-only skip in the GUI run; 16 optional-dependency skips
+  in the core-only run). Real local Ollama check with `qwen3.5:9b`: 672
+  thinking chunks arrived and were hidden; the readable answer streamed with no
+  `[thinking]` prefix and the session completed normally.
 - **2026-12-08 (Phase 3)**: Completed the guided desktop application, report
   history, native packaging and IT-managed model distribution. New modules:
   `services.py` (one engine for CLI and GUI), `gui.py` (optional PySide6, six

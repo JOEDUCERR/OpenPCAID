@@ -317,10 +317,49 @@ if QT_AVAILABLE:
                     pass
                 self.finished.emit()
 
-        def _run_turn(self, text: str):
+        def _consume_stream(self, stream) -> bool:
+            """Present one streamed answer, keeping channels separate.
+
+            Thinking is internal reasoning. It is never added to the
+            conversation transcript; the UI only shows a neutral activity
+            status. Normal content is streamed verbatim, and tool/progress
+            events keep their existing signals. Returns False when the
+            session was cancelled while reading.
+            """
             from .ollama_client import ChatChunk
+            from .session import Notice, SessionStats, ToolDone, ToolStart
+
+            content_started = False
+            for event in stream:
+                if self._cancel.is_set():
+                    return False
+                if isinstance(event, ChatChunk):
+                    if event.kind == "thinking":
+                        self.thinking.emit(event.text)
+                    elif event.kind == "content":
+                        if not content_started:
+                            content_started = True
+                            self.status.emit("Writing the answer...")
+                        self.text.emit(event.text)
+                elif isinstance(event, ToolStart):
+                    self.tool_started.emit(event.display)
+                    self.status.emit("Checking: " + event.display)
+                elif isinstance(event, ToolDone):
+                    output = event.output if self.config.get("show_tool_output") else ""
+                    self.tool_done.emit(event.display, event.ok, event.seconds,
+                                        event.declined, output)
+                    self.status.emit("Finished: " + event.display)
+                elif isinstance(event, Notice):
+                    self.notice.emit(event.text)
+                elif isinstance(event, SessionStats):
+                    self.status.emit(
+                        f"Answer complete ({event.tool_calls} check"
+                        f"{'' if event.tool_calls == 1 else 's'}).")
+            return not self._cancel.is_set()
+
+        def _run_turn(self, text: str):
             from .services import build_session_report
-            from .session import MessageTooLong, Notice, SessionStats, ToolDone, ToolStart
+            from .session import MessageTooLong
 
             session = self.session
             if session is None:
@@ -337,28 +376,7 @@ if QT_AVAILABLE:
                 self.failed.emit(_friendly_error(exc), "")
                 return
             try:
-                for event in stream:
-                    if self._cancel.is_set():
-                        break
-                    if isinstance(event, ChatChunk):
-                        if event.kind == "thinking":
-                            self.thinking.emit(event.text)
-                        else:
-                            self.text.emit(event.text)
-                    elif isinstance(event, ToolStart):
-                        self.tool_started.emit(event.display)
-                        self.status.emit("Checking: " + event.display)
-                    elif isinstance(event, ToolDone):
-                        output = event.output if self.config.get("show_tool_output") else ""
-                        self.tool_done.emit(event.display, event.ok, event.seconds,
-                                            event.declined, output)
-                        self.status.emit("Finished: " + event.display)
-                    elif isinstance(event, Notice):
-                        self.notice.emit(event.text)
-                    elif isinstance(event, SessionStats):
-                        self.status.emit(
-                            f"Answer complete ({event.tool_calls} check"
-                            f"{'' if event.tool_calls == 1 else 's'}).")
+                self._consume_stream(stream)
             except Exception as exc:
                 self.failed.emit(_friendly_error(exc), "")
                 return
@@ -911,6 +929,11 @@ if QT_AVAILABLE:
 
         def append_line(self, text: str):
             self.transcript.appendPlainText(text)
+
+        def thinking_arrived(self, text: str = ""):
+            """Show only a neutral activity status, never raw reasoning text."""
+            if self._running:
+                self.status_label.setText("Analyzing...")
 
         def set_status(self, text: str):
             self.status_label.setText(text)
@@ -1855,10 +1878,17 @@ if QT_AVAILABLE:
             self.diagnosis.begin(issue)
             self.worker = DiagnosisWorker(config)
             worker = self.worker
+            self._wire_diagnosis_worker(worker)
+            self.navigate("diagnosis")
+            self.ready_status.setText("Diagnosing")
+            worker.start()
+
+        def _wire_diagnosis_worker(self, worker):
+            """Connect one worker's signals to the diagnosis presentation."""
             worker.status.connect(self.diagnosis.set_status)
             worker.text.connect(self.diagnosis.append_text)
-            worker.thinking.connect(lambda text: self.diagnosis.append_line(
-                "\n[thinking] " + text))
+            # Thinking is internal: show an activity label, not the text.
+            worker.thinking.connect(self.diagnosis.thinking_arrived)
             worker.tool_started.connect(self.diagnosis.tool_started)
             worker.tool_done.connect(self.diagnosis.tool_done)
             worker.notice.connect(lambda text: self.diagnosis.append_line("\n" + text))
@@ -1871,9 +1901,6 @@ if QT_AVAILABLE:
                 "\n[Session stopped safely. No new action was started.]"))
             worker.finished.connect(self._diagnosis_finished)
             worker.download.connect(self.diagnosis.set_download)
-            self.navigate("diagnosis")
-            self.ready_status.setText("Diagnosing")
-            worker.start()
 
         def send_followup(self, text: str):
             if self.worker is None:
