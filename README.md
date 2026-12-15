@@ -21,17 +21,21 @@ model distribution only contacts the approved Ollama registry or an
 administrator-provided HTTPS artifact.
 
 > Status: Phase 3 complete (2026-12-08), with post-Phase-3 fixes for context
-> exhaustion, desktop polish, GPU vision-projector preflight and
-> out-of-memory recovery. Phase 3 validation ran on Arch Linux with Python
-> 3.14.10; the suite grew from 343 to 405 tests in Phase 3 and now has **425
-> tests** (8 thinking-output, 5 context/theme and 7 vision/OOM regression tests
-> added afterwards). Latest workspace run on Linux with Python 3.12.3: 425
-> tests pass with optional extras installed (1 skipped) and without PySide6
-> (18 skipped: 11 desktop + 7 thinking GUI tests; cryptography was present).
-> The selector now adds a conservative GPU multimodal-projector allowance for
-> Qwen3.5 vision tiers, so the 9B model is not auto-selected on an ~11 GB card
-> where Ollama aborted with `CUDA error: out of memory`; mid-answer OOM errors
-> now explain recovery and keep earlier turns. Real Linux validation covered
+> exhaustion, desktop polish, GPU vision-projector preflight, out-of-memory
+> recovery and Linux desktop startup preflight. Phase 3 validation ran on Arch
+> Linux with Python 3.14.10; the suite grew from 343 to 405 tests in Phase 3
+> and now has **428
+> tests** (8 thinking-output, 5 context/theme, 7 vision/OOM and 3 Linux
+> Qt-startup regression tests added afterwards). Latest workspace run on Linux
+> with Python 3.12.3: 428 tests pass with optional extras installed (1 skipped)
+> and without PySide6 (21 skipped: 14 desktop + 7 thinking GUI tests;
+> cryptography was present). The selector now adds a conservative GPU
+> multimodal-projector allowance for Qwen3.5 vision tiers, so the 9B model is
+> not auto-selected on an ~11 GB card where Ollama aborted with `CUDA error:
+> out of memory`; mid-answer OOM errors now explain recovery and keep earlier
+> turns. On Linux, the desktop startup checks for a display and Qt's X11
+> system libraries and prints the exact package command instead of letting Qt
+> abort when one is missing. Real Linux validation covered
 > the frozen CLI/GUI/model-admin bundles, a Debian `.deb` assembly and content
 > inspection with `dpkg-deb`, an Arch `makepkg` build, an offscreen desktop
 > smoke test, the Ed25519 catalog keygen/build/sign/verify round trip, tamper
@@ -63,7 +67,11 @@ administrator-provided HTTPS artifact.
 - Disk space for the model: about 1.0 GB (tiny) to 6.6 GB (large).
 - Core and terminal interface: **no Python packages**; the standard library is
   enough.
-- Optional desktop interface: `PySide6` (install the `gui` extra).
+- Optional desktop interface: `PySide6` (install the `gui` extra). On Linux,
+  Qt's X11 plugin also needs system packages (`libxcb-cursor0`,
+  `libxkbcommon-x11-0`, `libegl1`, `libgl1` on Ubuntu/Debian); `pcaid-gui`
+  checks this before starting and prints the exact install command if one is
+  missing.
 - Optional IT model tooling: `cryptography` (install the `crypto` extra).
   Without it, signed-catalog commands explain what is missing instead of
   falling back to weak cryptography.
@@ -98,14 +106,17 @@ from the project folder with `python -m pcaid`.
 ### Optional: normal Python install
 
 ```sh
-python -m pip install .                    # terminal interface only
-python -m pip install ".[gui]"             # + desktop interface
-python -m pip install ".[gui,crypto]"      # + signed model-catalog tooling
+python3 -m pip install .                    # terminal interface only
+python3 -m pip install ".[gui]"             # + desktop interface
+python3 -m pip install ".[gui,crypto]"      # + signed model-catalog tooling
 pcaid --help
 pcaid-gui --help
 pcaid-model-admin --help
 ```
 
+On Windows use `py -3 -m pip` instead of `python3 -m pip`. On Ubuntu, the
+`python` command may not exist until a virtual environment is activated; use
+`python3` (or create one with `python3 -m venv .venv && source .venv/bin/activate`).
 `pyproject.toml` exposes `pcaid`, `pcaid-gui` and `pcaid-model-admin` and
 includes `models.json`.
 
@@ -167,16 +178,44 @@ Linux/macOS installer creates `~/.local/bin/pcaid`.
 
 ### Desktop application
 
-The desktop interface needs the optional PySide6 package. Install it once from
-the project folder (or add `[gui]` to a pip install), then start the app:
+The desktop interface needs the optional PySide6 package. On Ubuntu/Debian,
+`python3` is the default interpreter and `python` may not exist. From the
+project folder, a virtual environment is the cleanest setup:
 
 ```sh
-python -m pip install ".[gui]"
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -e ".[gui]"
+pcaid-gui
+```
+
+Without a virtual environment, install once with `python3 -m pip install ".[gui]"`
+(or `py -3 -m pip install ".[gui]"` on Windows), then start the app:
+
+```sh
 pcaid-gui                                             # installed console script
 pcaid --gui                                           # same from the terminal command
-python3 -m pcaid.gui                                  # from the project folder
+python3 -m pcaid.gui                                  # from the project folder without installing the script
 python3 -m pcaid --gui                                # from the project folder
 ```
+
+`python3 -m pcaid-gui` does not work because the console script name contains
+a hyphen; use `pcaid-gui`, `pcaid --gui` or `python3 -m pcaid.gui` instead.
+
+On Linux, PySide6's X11 platform plugin also needs system libraries that `pip`
+does not install. If one is missing, `pcaid-gui` prints the exact package
+command and exits cleanly instead of letting Qt abort:
+
+```sh
+sudo apt install libxcb-cursor0 libxkbcommon-x11-0 libegl1 libgl1            # Ubuntu/Debian
+sudo dnf install xcb-util-cursor libxkbcommon-x11 mesa-libEGL mesa-libGL     # Fedora/RHEL
+sudo pacman -S xcb-util-cursor libxkbcommon-x11 libglvnd                     # Arch
+```
+
+In a Wayland session, `QT_QPA_PLATFORM=wayland pcaid-gui` can avoid the X11
+packages. If no graphical display is available (for example an SSH or console
+session), the app explains how to run the terminal interface instead of
+aborting.
 
 On Windows from the project folder, use `py -3 -m pcaid.gui` or
 `py -3 -m pcaid --gui`. If you installed with the source installer (which does
@@ -574,12 +613,12 @@ profile the PC  ->  pick a model  ->  ensure it is downloaded  ->  load it
 ## Testing
 
 ```sh
-python -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -v
 ```
 
 The suite uses a fake Ollama server, canned command output, and temporary
 folders. It does not need Ollama, a model, internet, or a display. It currently
-has **425 tests** and runs in about four seconds. GUI tests are skipped when
+has **428 tests** and runs in about four seconds. GUI tests are skipped when
 PySide6 is not installed, and signed-catalog tests are skipped when
 cryptography is not installed; with the `gui,crypto` extras they run under Qt's
 offscreen platform (set `QT_QPA_PLATFORM=offscreen` on headless systems).
@@ -601,6 +640,8 @@ What is covered:
   permission gate,
 - checks: `df`, `ps`, `tasklist`, memory, startup entries, error log, network,
   uptime, `ask_user`, no-shell execution,
+- Linux desktop startup preflight: missing display, missing X11 libraries with
+  package commands, and offscreen/Wayland exemptions,
 - Phase 2 diagnostics: CPU, storage, layered network, services, battery,
   thermal and printer parsers/collectors, registry metadata, employee versus
   technician tool sets, honest unavailable measurements,
@@ -712,8 +753,8 @@ the transcripts; the checks are a first filter, not a grade.
 **Phase 2 validation status:**
 
 - Automated: **343 tests passed at Phase 2 completion**; Phase 3 delivered
-  **405 tests**, and the current suite has **425 tests** after thinking-output,
-  context/theme and vision/OOM regressions were added. See
+  **405 tests**, and the current suite has **428 tests** after thinking-output,
+  context/theme, vision/OOM and Linux Qt-startup regressions were added. See
   [docs/PHASE2_VALIDATION.md](docs/PHASE2_VALIDATION.md) for the exact Phase 2
   count, commands and matrix.
 - Real Linux diagnostics: all 13 Phase 2 diagnostic tools ran through the real
@@ -743,9 +784,9 @@ the transcripts; the checks are a first filter, not a grade.
 **Phase 3 validation status:**
 
 - Automated: Phase 3 validation ran on Arch Linux with Python 3.14.10 (405
-  tests at that time). The current post-Phase-3 suite has **425 tests**: a full
+  tests at that time). The current post-Phase-3 suite has **428 tests**: a full
   run with optional extras passes with 1 skipped (the missing-PySide6 fallback
-  test), and a run without PySide6 passes with 18 skipped (11 desktop tests and
+  test), and a run without PySide6 passes with 21 skipped (14 desktop tests and
   7 thinking-regression GUI tests). Signed-catalog tests skip as well when
   cryptography is absent. The Phase 1/2 suite is unchanged apart from the
   version bump and a shared-engine integration test.
@@ -802,9 +843,11 @@ the transcripts; the checks are a first filter, not a grade.
   code signing, MSIX trust, Apple Developer ID signing and notarization require
   real credentials and were not run here. Unsigned development artifacts are
   labeled `UNSIGNED`.
-- The desktop interface needs the optional `PySide6` package and was smoke-tested
-  offscreen only; real window-manager, multi-monitor, accessibility and
-  high-DPI behavior are unverified.
+- The desktop interface needs the optional `PySide6` package, plus Qt's X11
+  system libraries on Linux; startup preflight now explains missing libraries
+  or a missing display, but the app was smoke-tested offscreen only. Real
+  window-manager, multi-monitor, accessibility and high-DPI behavior are
+  unverified.
 - The source install still needs Python. Native packages bundle Python, but
   only the Linux bundle was built in this workspace.
 - Report history keeps a rebuildable `index.json` cache beside the reports. It is
@@ -907,7 +950,7 @@ pcaid/
   logbook.py            readable + JSONL session log, permissions and retention
   privacy.py            sanitize personal data and secrets
   ui.py                 plain terminal menu/confirm helpers
-tests/                  425 tests + fake Ollama
+tests/                  428 tests + fake Ollama
 evals/                  realistic issues + runner
 install/                Phase 1 Linux/macOS and Windows source installers
 ```

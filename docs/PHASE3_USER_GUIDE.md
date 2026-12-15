@@ -28,20 +28,41 @@ Your organisation may provide a signed installer, or you may run from a Python
 checkout. The desktop application needs the optional PySide6 package:
 
 ```sh
-python -m pip install "pcaid[gui]"
+python3 -m pip install "pcaid[gui]"
 pcaid-gui
 ```
 
-From a source checkout, install the optional package once and run it without
-installing pcaid itself:
+From a source checkout on Ubuntu/Debian, `python` may not exist; use `python3`
+and a virtual environment if you prefer a clean setup:
 
 ```sh
-python -m pip install ".[gui]"      # or: python -m pip install PySide6
-python3 -m pcaid.gui                # Linux / macOS
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -e ".[gui]"  # or: python3 -m pip install PySide6
+pcaid-gui                           # installed console script
+python3 -m pcaid.gui                # Linux / macOS, without installing the script
 python3 -m pcaid --gui              # same
 py -3 -m pcaid.gui                  # Windows
 py -3 -m pcaid --gui                # same
 ```
+
+`python3 -m pcaid-gui` does **not** work because the console script name
+contains a hyphen; use `pcaid-gui`, `pcaid --gui` or `python3 -m pcaid.gui`.
+On Windows use `py -3 -m pip` instead of `python3 -m pip`.
+
+On Linux, PySide6's X11 platform plugin also needs system libraries that pip
+does not install. If one is missing, pcaid prints the exact package command
+instead of letting Qt abort:
+
+```sh
+sudo apt install libxcb-cursor0 libxkbcommon-x11-0 libegl1 libgl1            # Ubuntu/Debian
+sudo dnf install xcb-util-cursor libxkbcommon-x11 mesa-libEGL mesa-libGL     # Fedora/RHEL
+sudo pacman -S xcb-util-cursor libxkbcommon-x11 libglvnd                     # Arch
+```
+
+In a Wayland session, `QT_QPA_PLATFORM=wayland pcaid-gui` can avoid the X11
+packages. In a console or SSH session with no graphical display, pcaid explains
+the problem and points to the terminal interface instead of aborting.
 
 The terminal interface works without PySide6:
 
@@ -288,6 +309,17 @@ public issue.
 ## Troubleshooting the application
 
 **"PySide6 is not installed"**: install `pcaid[gui]` or use the terminal.
+
+**Qt platform plugin "xcb" / missing `libxcb-cursor.so.0`**: install Qt's
+Linux X11 runtime packages (`sudo apt install libxcb-cursor0 libxkbcommon-x11-0
+libegl1 libgl1` on Ubuntu/Debian, or the `dnf`/`pacman` equivalents printed by
+pcaid), try `QT_QPA_PLATFORM=wayland pcaid-gui` in a Wayland session, or use
+the terminal. pcaid prints this guidance before Qt starts.
+
+**No graphical display**: run `pcaid-gui` from a desktop session, or use
+`pcaid "problem"` / `python3 -m pcaid "problem"` in a console or SSH session.
+`python3 -m pcaid-gui` is not a valid module invocation; use `pcaid-gui` or
+`python3 -m pcaid.gui`.
 
 **Ollama is not available**: start Ollama, then refresh. On Linux, check
 `ollama serve`; on Windows/macOS, start the Ollama app.

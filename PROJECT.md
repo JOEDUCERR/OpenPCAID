@@ -60,6 +60,7 @@ IT experience.
 | GUI uses one shared Fusion QSS for system/light/dark palettes with card/hero/banner hierarchy, accessible text+colour statuses and clearer spacing | Done (post-Phase-3 polish) |
 | GPU memory estimates include Ollama's conservative multimodal-projector overhead for vision models; 9B is not auto-selected on ~11 GB cards | Done (post-Phase-3 fix) |
 | OOM errors are distinguished from GPU/driver faults, give recovery advice, roll back the failed turn and are logged (`chat_error`) | Done (post-Phase-3 fix) |
+| Linux desktop startup preflights the display and Qt X11 system libraries, printing package commands instead of letting Qt abort | Done (post-Phase-3 fix) |
 | Token counts are estimates (characters / 3, pessimistic) | Done |
 | Prompt states the OS and shell, forbids other systems' tools, asks for plain text | Done |
 | Thinking is switched off by default when the model allows it; `--think on` enables it | Done (real-model check pending) |
@@ -215,7 +216,7 @@ Commands (from the project root):
   `--report-dir`, `--yes`, `--overwrite`, `--plain`
 - `python -m pcaid.profiler` (summary), `--json`, `--no-network`
 - `python -m pcaid.selector` (probe this PC, auto), `--light`, `--heavy`, `--ctx N`, `--table`, `--profile FILE`
-- `python -m unittest discover -s tests -v` (425 tests, about four seconds)
+- `python -m unittest discover -s tests -v` (428 tests, about four seconds)
 - `python -m evals.run_evals --model qwen3.5:4b` (real model required)
 
 ## 6. Selector rules (current)
@@ -433,12 +434,14 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
 ### Post-Phase-3 context, desktop and OOM fixes, 2026-12-16
 
 - Linux workspace, Python 3.12.3, PySide6 6.12.1, cryptography 51.0.1:
-  full suite **425 tests pass**, 1 skipped (the missing-PySide6 fallback test);
-  the system interpreter without PySide6 passes 425 tests with 18 skipped
-  (11 desktop + 7 thinking-regression GUI tests; cryptography was present).
-  Twelve tests were added across the two 2026-12-16 updates: four for context
-  compaction/summaries, one for theme stylesheet coverage, and seven for GPU
-  vision preflight/OOM classification, logging, rollback and desktop recovery.
+  full suite **428 tests pass**, 1 skipped (the missing-PySide6 fallback test);
+  the system interpreter without PySide6 passes 428 tests with 21 skipped
+  (14 desktop + 7 thinking-regression GUI tests; cryptography was present).
+  Fifteen tests were added across the 2026-12-16 updates: four for context
+  compaction/summaries, one for theme stylesheet coverage, seven for GPU
+  vision preflight/OOM classification, logging, rollback and desktop recovery,
+  and three for Linux Qt startup preflight (missing display, missing X11
+  packages and offscreen/Wayland exemptions).
 - Context: older verbose tool results and long older answers are compacted
   before whole turns are dropped; earlier verbose tool results inside the
   current question are compacted too while the freshest result stays intact;
@@ -453,6 +456,14 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
   on the 11 GB profile. CLI/GUI distinguish OOM from GPU faults, print
   actionable recovery advice, log `chat_error`, roll back the failed turn and
   keep the session usable. A real post-fix run was not performed.
+- Linux desktop startup: on Ubuntu 24.04 the host lacked `libxcb-cursor0`, so
+  Qt aborted before Python could report the problem. `pcaid-gui` now checks
+  for a display and the Qt X11 runtime libraries before creating
+  `QApplication`, and prints the exact `apt`/`dnf`/`pacman` command (or a
+  Wayland alternative) with exit code 1. The real host command printed the
+  package instructions cleanly; `python3 -m pcaid-gui` is documented as
+  invalid because the console script has a hyphen. No real interactive
+  desktop was exercised.
 
 ## 10. Open questions and known limitations
 
@@ -521,8 +532,11 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
   Phase 3 native packages bundle Python with PyInstaller, but only the Linux
   bundle was built here. Only 3.12.3 was available locally; 3.13, 3.14 and 3.15
   are **not tested**.
-- Desktop installs need the optional PySide6 package. Packaged builds include
-  it; the core and terminal never import it.
+- Desktop installs need the optional PySide6 package. On Linux, Qt's X11
+  plugin also needs host X11/EGL libraries such as `libxcb-cursor0` (the
+  `.deb` declares them; source/pip installs must install them, and
+  `pcaid-gui` prints the exact command before Qt starts if one is missing).
+  Packaged builds include PySide6; the core and terminal never import it.
 - `runtime.sweep_orphans` only removes stale *session records*. It never deletes
   or unloads a model. A live PID wins, but the registry also stores a process
   start time: a reused PID with a different start time is treated as stale on
@@ -611,6 +625,21 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
 
 ## 12. Log (newest first)
 
+- **2026-12-16 (Linux desktop startup preflight)**: `pcaid-gui` on the Ubuntu
+  24.04 host aborted with Qt's xcb platform plugin error because
+  `libxcb-cursor0` was missing, after `pip install -e ".[gui]"` had succeeded
+  and `python3 -m pcaid-gui` had failed as a non-module name. `gui.py` now
+  checks, before `QApplication`, for a graphical display and the Linux Qt X11
+  runtime libraries (`libxcb-cursor`, `libxkbcommon-x11`, libGL, libEGL,
+  libdbus-1, libfontconfig). Missing libraries or a missing display print
+  distro-specific install commands, a Wayland option and the terminal
+  alternative, then exit 1 instead of aborting. `--help` and `--version` still
+  work without a display. README and the user guide now use `python3 -m pip`
+  on Linux, show the venv flow, list the Linux system packages and warn that
+  `python3 -m pcaid-gui` is not valid. Added 3 Linux startup tests. Full suite:
+  **428 tests pass** (1 skipped with extras; 21 skipped without PySide6 with
+  cryptography present). The host's missing package was not installed in this
+  session and no real window was opened.
 - **2026-12-16 (CUDA OOM preflight and recovery)**: Investigated a real
   multi-tool `qwen3.5:9b` run that failed mid-answer with `CUDA error: out of
   memory` on an 11 GB GTX 1080 Ti. Ollama 0.32.14 reserved a 4,657.81 MiB CUDA

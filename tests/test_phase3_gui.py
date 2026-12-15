@@ -4,11 +4,15 @@ They are skipped when PySide6 is not installed. In CI the GUI extra is installed
 and the tests run with Qt's offscreen platform, so no display or window manager
 is required.
 """
+import io
 import json
 import os
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -229,6 +233,56 @@ class GuiCommandLineTests(unittest.TestCase):
         # A very long error must not push the recovery advice out of the box.
         long_message = gui._friendly_error(Exception("CUDA error: out of memory\n" + "x" * 3000))
         self.assertIn("Try a smaller model", long_message)
+
+
+@unittest.skipUnless(gui.QT_AVAILABLE and sys.platform.startswith("linux"),
+                     "Linux desktop startup check needs PySide6 on Linux")
+class LinuxStartupTests(unittest.TestCase):
+    @staticmethod
+    def _environment(**values):
+        clean = {key: value for key, value in os.environ.items()
+                 if key not in ("DISPLAY", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM",
+                                "XDG_SESSION_TYPE")}
+        clean.update(values)
+        return mock.patch.dict(os.environ, clean, clear=True)
+
+    def test_no_display_explains_the_problem_and_the_terminal_alternative(self):
+        with self._environment():
+            problem = gui._qt_platform_problem()
+        self.assertIsNotNone(problem)
+        self.assertIn("graphical display", problem)
+        self.assertIn("DISPLAY", problem)
+        self.assertIn("python3 -m pcaid", problem)
+
+    def test_missing_xcb_cursor_explains_packages_before_qt_aborts(self):
+        with self._environment(DISPLAY=":0", XDG_SESSION_TYPE="x11"):
+            with mock.patch.object(
+                    gui, "_library_available",
+                    side_effect=lambda name: name != "libxcb-cursor.so.0"):
+                buffer = io.StringIO()
+                with redirect_stderr(buffer):
+                    code = gui.main([])
+        self.assertEqual(code, 1)
+        text = buffer.getvalue()
+        self.assertIn("libxcb-cursor.so.0", text)
+        self.assertIn("libxcb-cursor0", text)
+        self.assertIn("sudo apt install libxcb-cursor0", text)
+        self.assertIn("xcb-util-cursor", text)
+        self.assertIn('Use "pcaid-gui" or "python3 -m pcaid.gui"', text)
+        self.assertNotIn("Traceback", text)
+
+    def test_offscreen_and_wayland_platforms_skip_the_x11_check(self):
+        with self._environment(QT_QPA_PLATFORM="offscreen"):
+            with mock.patch.object(gui, "_library_available", return_value=False):
+                self.assertIsNone(gui._qt_platform_problem())
+        with self._environment(DISPLAY=":0", WAYLAND_DISPLAY="wayland-0",
+                               XDG_SESSION_TYPE="wayland"):
+            with mock.patch.object(gui, "_library_available", return_value=False):
+                self.assertIsNone(gui._qt_platform_problem())
+        with self._environment(DISPLAY=":0", WAYLAND_DISPLAY="wayland-0",
+                               QT_QPA_PLATFORM="wayland"):
+            with mock.patch.object(gui, "_library_available", return_value=False):
+                self.assertIsNone(gui._qt_platform_problem())
 
 
 if __name__ == "__main__":

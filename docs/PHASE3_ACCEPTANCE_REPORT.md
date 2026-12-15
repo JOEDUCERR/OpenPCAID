@@ -111,9 +111,10 @@ Detailed evidence and commands are in
 | --- | --- | --- |
 | Context exhaustion fixed in CLI and GUI | **PASS (automated)** | Shared `session.py` compacts older tool summaries/answers and earlier in-turn tool results before dropping turns; bounded dropped-turn summary; 4 new tests in `tests/test_session.py` |
 | Desktop visual polish with consistent themes | **PASS (offscreen)** | Shared Fusion QSS for system/light/dark palettes, card/hero/status-banner hierarchy, text+colour check statuses; theme stylesheet test in `tests/test_phase3_gui.py`; real window manager **NOT TESTED** |
-| README user run commands updated | **PASS** | Terminal, desktop, source-checkout and Windows forms documented under `Run it` |
+| README user run commands updated | **PASS** | Terminal, desktop, source-checkout and Windows forms documented under `Run it`; Ubuntu uses `python3 -m pip`, shows the venv flow, lists Linux Qt X11 packages and warns that `python3 -m pcaid-gui` is not valid |
 | GPU vision-projector preflight and OOM recovery | **PASS (automated)** | 11 GB profile now auto-selects 4B instead of 9B; custom vision tags include GPU overhead; CLI/GUI OOM messages give recovery advice, log `chat_error`, roll back the failed turn and keep earlier answers. See `PROJECT.md` section 9 for the real 2026-12-16 OOM evidence |
-| Current automated suite | **PASS** | Linux Python 3.12.3: 425 tests pass, 1 skipped with extras; system interpreter without PySide6 (cryptography present) 425 pass, 18 skipped |
+| Linux desktop startup preflight | **PASS (automated + host command)** | Missing display and missing Qt X11 libraries print actionable package/terminal guidance and exit 1 instead of Qt aborting; verified with 3 tests and against the host's missing `libxcb-cursor0`. A real window was **NOT TESTED** |
+| Current automated suite | **PASS** | Linux Python 3.12.3: 428 tests pass, 1 skipped with extras; system interpreter without PySide6 (cryptography present) 428 pass, 21 skipped |
 | Real interactive desktop / real-Ollama post-fix run | **NOT TESTED** | Fixes verified with fake Ollama, unit tests and the recorded real failure profile; no real post-fix model run or host Ollama config change |
 
 The historical Phase 3 rows above still record the 2026-12-08 run (405 tests).

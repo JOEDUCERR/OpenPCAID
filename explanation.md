@@ -59,10 +59,10 @@ explicit `y` from the user. pcaid never elevates itself.
 > and was inspected with `dpkg-deb`, `makepkg` built the Arch package, the
 > desktop worked under Qt's offscreen platform, and a disposable Ed25519 catalog
 > completed keygen → build → sign → verify with tampered data rejected. Later
-> fixes for context exhaustion, desktop polish and GPU vision/OOM handling
-> bring the suite to **425 tests** (8 thinking-output, 5 context/theme and 7
-> vision/OOM regressions added after Phase 3), validated on Linux with Python
-> 3.12.3. The
+> fixes for context exhaustion, desktop polish, GPU vision/OOM handling and
+> Linux Qt startup preflight bring the suite to **428 tests** (8
+> thinking-output, 5 context/theme, 7 vision/OOM and 3 Linux Qt-startup
+> regressions added after Phase 3), validated on Linux with Python 3.12.3. The
 > Debian package was not installed system-wide, and Windows, macOS, real
 > signing/notarization, real desktop interaction and real managed-model
 > downloads are **not** validated. See `docs/PHASE3_VALIDATION.md`.
@@ -545,11 +545,20 @@ the system, light and dark palettes. Check states use bold words (`RUNNING`,
 `COMPLETE`, `FAILED`, `DECLINED`) as well as colour, so status is accessible
 without relying on colour alone.
 
-To open it, install the optional package (`python -m pip install ".[gui]"` from
-the project folder) and run `pcaid-gui`, `pcaid --gui`, or
-`python3 -m pcaid.gui`. PySide6 is imported only by `gui.py`. The core package
+To open it, install the optional package (`python3 -m pip install -e ".[gui]"`
+from the project folder) and run `pcaid-gui`, `pcaid --gui`, or
+`python3 -m pcaid.gui`. `python3 -m pcaid-gui` is not valid because the console
+script name has a hyphen. PySide6 is imported only by `gui.py`. The core package
 and the terminal work without it; `pcaid --gui` prints the install hint and
 exits if it is missing.
+
+On Linux, PySide6's X11 platform plugin also needs host system packages
+(`libxcb-cursor0`, `libxkbcommon-x11-0`, `libegl1`, `libgl1` on
+Ubuntu/Debian). Before `QApplication` starts, `gui.main` checks for a display
+and those libraries; if one is missing, it prints the exact `apt`, `dnf` or
+`pacman` command (or the `QT_QPA_PLATFORM=wayland` alternative) and exits with
+status 1 instead of letting Qt abort. A console or SSH session with no display
+gets the terminal command instead.
 
 ### 4.21 Saved history
 
@@ -667,7 +676,10 @@ signature it did not verify.
   versions get advice-only mode with a warning.
 - Disk space for the chosen model (about 1.0 GB to 6.6 GB), cached by Ollama.
 - Core and terminal interface: no Python packages, standard library only.
-- Optional desktop interface: `PySide6` (the `gui` extra).
+- Optional desktop interface: `PySide6` (the `gui` extra), plus Qt's X11
+  system libraries on Linux (`libxcb-cursor0`, `libxkbcommon-x11-0`, `libegl1`,
+  `libgl1` on Ubuntu/Debian); `pcaid-gui` explains missing packages before Qt
+  starts.
 - Optional IT model tooling: `cryptography` (the `crypto` extra).
 
 Supported systems: Windows 10/11, macOS, Linux. This workspace tested Ubuntu
@@ -691,13 +703,17 @@ powershell -ExecutionPolicy Bypass -File install\install.ps1
 Or install as a normal Python package:
 
 ```sh
-python -m pip install .                # terminal only
-python -m pip install ".[gui]"         # + desktop
-python -m pip install ".[gui,crypto]"  # + signed model catalog tooling
+python3 -m pip install .                # terminal only
+python3 -m pip install ".[gui]"         # + desktop
+python3 -m pip install ".[gui,crypto]"  # + signed model catalog tooling
 pcaid --help
 pcaid-gui --help
 pcaid-model-admin --help
 ```
+
+On Ubuntu, `python3` is the default interpreter and `python` may not exist.
+Use `python3 -m venv .venv && source .venv/bin/activate` for the cleanest
+source-checkout setup; on Windows use `py -3 -m pip` instead of `python3 -m pip`.
 
 Native packages can also be built with the scripts in `packaging/`; see
 [packaging/README.md](packaging/README.md). The installers do not install Ollama
@@ -719,6 +735,7 @@ pcaid "my laptop is slow"                  # describe it on the command line
 pcaid-gui                                  # open the desktop application
 pcaid --gui                                # same, from the terminal command
 python3 -m pcaid.gui                       # same, without installing the console script
+# Note: "python3 -m pcaid-gui" is not a module; use one of the forms above.
 pcaid --light "no sound"                   # smallest model
 pcaid --heavy "PC freezes"                 # largest model that fits, may be slow
 pcaid --model qwen3.5:2b "printer offline" # skip the selector
@@ -1347,7 +1364,7 @@ The project itself contains:
 
 ```
 pcaid/              the program (core, CLI, optional GUI, history, model tooling)
-tests/              425 tests and a fake Ollama server
+tests/              428 tests and a fake Ollama server
 evals/              28 realistic issues and a real-model runner
 install/            Phase 1 Linux/macOS and Windows source installers
 packaging/          PyInstaller bundles, native package scripts, CI, examples
@@ -1367,7 +1384,7 @@ explanation.md      this file
 python3 -m unittest discover -s tests -v
 ```
 
-This currently runs **425 tests** in a few seconds. They use a fake Ollama
+This currently runs **428 tests** in a few seconds. They use a fake Ollama
 server, canned command output and temporary folders. No Ollama, model, internet
 connection or display is needed. With PySide6 installed, the optional GUI tests
 run under Qt's offscreen platform; without it they are skipped automatically.
@@ -1379,6 +1396,8 @@ Coverage includes:
 - streaming chat, thinking, tool calls, pull, unload, version compatibility,
   privacy guards, OOM classification/hints, failed-turn rollback and error
   logging,
+- Linux desktop startup preflight: missing display, missing X11 libraries with
+  distro package commands, and offscreen/Wayland exemptions,
 - conversation history, whole-turn trimming, original-problem retention,
   structured tool-result compaction, older-answer shortening, bounded
   dropped-turn summaries and in-turn compaction of earlier verbose checks,
@@ -1506,9 +1525,10 @@ python3 -m pcaid.selector --explain  # why this model was chosen
 - Windows/macOS installers are unsigned unless organisation credentials are
   supplied, so SmartScreen and Gatekeeper warnings are expected for development
   artifacts. Unsigned artifacts are labeled `UNSIGNED`.
-- The desktop interface needs the optional PySide6 package. Real
-  window-manager, multi-monitor, accessibility and high-DPI behavior are
-  unverified.
+- The desktop interface needs the optional PySide6 package and, on Linux,
+  Qt's host X11/EGL system libraries. Startup preflight now explains missing
+  libraries or a missing display instead of aborting, but real window-manager,
+  multi-monitor, accessibility and high-DPI behavior are unverified.
 - Report history uses a rebuildable `index.json` cache, not a database. It is
   only as private as the user's report folder.
 - Managed model signing uses an Ed25519 private key file on the IT signing

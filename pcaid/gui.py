@@ -75,6 +75,91 @@ def _print_usage() -> None:
     print("  --version      show the application version and exit")
 
 
+# Qt's X11 plugin needs these system libraries on Linux. The PySide6 wheel
+# provides the Python package and Qt plugins, not the host X11/EGL libraries.
+# Check before QApplication starts, because a missing plugin dependency makes
+# Qt abort the process instead of raising a Python exception.
+_QT_XCB_LIBRARIES = (
+    ("libxcb-cursor.so.0", "libxcb-cursor0", "xcb-util-cursor", "xcb-util-cursor"),
+    ("libxkbcommon-x11.so.0", "libxkbcommon-x11-0", "libxkbcommon-x11", "libxkbcommon-x11"),
+    ("libGL.so.1", "libgl1", "mesa-libGL", "libglvnd"),
+    ("libEGL.so.1", "libegl1", "mesa-libEGL", "libglvnd"),
+    ("libdbus-1.so.3", "libdbus-1-3", "dbus-libs", "dbus"),
+    ("libfontconfig.so.1", "libfontconfig1", "fontconfig", "fontconfig"),
+)
+
+
+def _library_available(name: str) -> bool:
+    try:
+        import ctypes
+        ctypes.CDLL(name)
+        return True
+    except OSError:
+        return False
+
+
+def _no_display_message() -> str:
+    return (
+        "The pcaid desktop interface needs a graphical display.\n"
+        "No DISPLAY or WAYLAND_DISPLAY is set in this session.\n\n"
+        "Run pcaid-gui from a desktop session. The terminal interface works here:\n"
+        '  python3 -m pcaid "describe the problem"\n'
+    )
+
+
+def _qt_platform_problem() -> Optional[str]:
+    """Explain common Linux Qt startup failures before Qt can abort."""
+    if not sys.platform.startswith("linux"):
+        return None
+    platform = os.environ.get("QT_QPA_PLATFORM", "").strip().lower()
+    display = os.environ.get("DISPLAY", "").strip()
+    wayland = os.environ.get("WAYLAND_DISPLAY", "").strip()
+    session = os.environ.get("XDG_SESSION_TYPE", "").strip().lower()
+
+    if platform and not platform.startswith("xcb"):
+        return None  # offscreen, wayland, minimal, etc. are intentional choices
+    if not display:
+        if not platform and wayland:
+            return None  # Wayland-only session; Qt will use the Wayland plugin
+        return _no_display_message()
+    if not platform and wayland and session == "wayland":
+        return None
+
+    missing = [entry for entry in _QT_XCB_LIBRARIES
+               if not _library_available(entry[0])]
+    if not missing:
+        return None
+
+    lines = [
+        "The pcaid desktop interface cannot start because Qt's X11 platform "
+        "plugin needs system libraries that are missing:",
+        "",
+    ]
+    for library, debian, fedora, arch in missing:
+        lines.append(
+            f"  - {library} (Ubuntu/Debian: {debian}; Fedora/RHEL: {fedora}; Arch: {arch})")
+    debian_packages = " ".join(dict.fromkeys(entry[1] for entry in missing))
+    fedora_packages = " ".join(dict.fromkeys(entry[2] for entry in missing))
+    arch_packages = " ".join(dict.fromkeys(entry[3] for entry in missing))
+    lines.extend([
+        "",
+        "Install them with your system package manager, then try again:",
+        f"  Ubuntu/Debian: sudo apt install {debian_packages}",
+        f"  Fedora/RHEL:   sudo dnf install {fedora_packages}",
+        f"  Arch:          sudo pacman -S {arch_packages}",
+        "",
+        "In a Wayland session you can also try the Wayland plugin instead:",
+        "  QT_QPA_PLATFORM=wayland pcaid-gui",
+        "",
+        "The terminal interface does not need these packages:",
+        '  python3 -m pcaid "describe the problem"',
+        "",
+        'Use "pcaid-gui" or "python3 -m pcaid.gui" to start the desktop '
+        '(not "python -m pcaid-gui").',
+    ])
+    return "\n".join(lines)
+
+
 if QT_AVAILABLE:
 
     # ------------------------------------------------------------------
@@ -2528,6 +2613,10 @@ if QT_AVAILABLE:
             print(f"pcaid-gui: unrecognised argument: {unknown[0]}", file=sys.stderr)
             _print_usage()
             return 2
+        problem = _qt_platform_problem()
+        if problem:
+            print(problem, file=sys.stderr)
+            return 1
         from .user_settings import load_settings
         app = QApplication(list(sys.argv if argv is None else argv))
         app.setApplicationName("pcaid")
