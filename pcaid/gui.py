@@ -55,8 +55,12 @@ def _format_bytes(value) -> str:
 
 
 def _friendly_error(exc: Exception) -> str:
+    from .ollama_client import out_of_memory_hint
     text = str(exc).strip() or exc.__class__.__name__
-    return text[:1200]
+    hint = out_of_memory_hint(text)
+    if hint and hint not in text:
+        text = text[:900] + "\n" + hint
+    return text[:1800]
 
 
 def _print_usage() -> None:
@@ -297,9 +301,14 @@ if QT_AVAILABLE:
                         break
                     self._run_turn(text)
             except OllamaError as exc:
-                self.failed.emit(_friendly_error(exc),
-                                 "Ollama is the local program that runs the AI model. "
-                                 "Start it and try again.")
+                from .ollama_client import out_of_memory_hint
+                if self.log is not None:
+                    self.log.event("chat_error", error=str(exc))
+                detail = ""
+                if not out_of_memory_hint(str(exc)):
+                    detail = ("Ollama is the local program that runs the AI model. "
+                              "Start it and try again.")
+                self.failed.emit(_friendly_error(exc), detail)
             except Exception as exc:
                 detail = traceback.format_exc(limit=6) if self.config.get("mode") == "technician" else ""
                 self.failed.emit(_friendly_error(exc), detail)
@@ -357,7 +366,18 @@ if QT_AVAILABLE:
                         f"{'' if event.tool_calls == 1 else 's'}).")
             return not self._cancel.is_set()
 
+        def _report_turn_error(self, exc: Exception):
+            """Keep the session usable after a failed answer or follow-up."""
+            message = _friendly_error(exc)
+            if self.log is not None:
+                self.log.event("chat_error", error=str(exc))
+            self.notice.emit("\n[error: " + message + "]")
+            first_line = message.splitlines()[0] if message else "Answer failed"
+            self.status.emit("Answer failed: " + first_line)
+            self.turn_finished.emit()
+
         def _run_turn(self, text: str):
+            from .ollama_client import OllamaError
             from .services import build_session_report
             from .session import MessageTooLong
 
@@ -372,11 +392,21 @@ if QT_AVAILABLE:
                     f"That message is too long for the model memory (about {exc.needed} "
                     f"tokens; room for about {exc.allowed}). Paste less.")
                 return
+            except OllamaError as exc:
+                self._report_turn_error(exc)
+                return
             except Exception as exc:
                 self.failed.emit(_friendly_error(exc), "")
                 return
             try:
                 self._consume_stream(stream)
+            except OllamaError as exc:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+                self._report_turn_error(exc)
+                return
             except Exception as exc:
                 self.failed.emit(_friendly_error(exc), "")
                 return
@@ -442,21 +472,26 @@ if QT_AVAILABLE:
             self.setMinimumWidth(520)
             self.answer = ""
             layout = QVBoxLayout(self)
+            layout.setContentsMargins(24, 22, 24, 22)
+            layout.setSpacing(10)
             title = QLabel(question)
             title.setWordWrap(True)
             title.setObjectName("dialogTitle")
             layout.addWidget(title)
             for option in options:
                 button = QPushButton(str(option))
+                button.setObjectName("optionButton")
                 button.setAccessibleName("Answer: " + str(option))
                 button.clicked.connect(lambda _checked=False, value=str(option):
                                        self._choose(value))
                 layout.addWidget(button)
             other = QHBoxLayout()
+            other.setSpacing(8)
             self.other = QLineEdit()
             self.other.setPlaceholderText("Or type a different answer")
             self.other.setAccessibleName("Your own answer")
             submit = QPushButton("Use this answer")
+            submit.setObjectName("primary")
             submit.clicked.connect(lambda: self._choose(self.other.text().strip()))
             other.addWidget(self.other)
             other.addWidget(submit)
@@ -483,21 +518,26 @@ if QT_AVAILABLE:
             self.setMinimumSize(620, 460)
             self.approved = False
             layout = QVBoxLayout(self)
+            layout.setContentsMargins(24, 22, 24, 22)
+            layout.setSpacing(10)
             title = QLabel("ACTION REQUIRES APPROVAL")
             title.setObjectName("dialogTitle")
             layout.addWidget(title)
             note = QLabel("The default is Reject. Closing this window rejects the action.")
             note.setWordWrap(True)
+            note.setObjectName("subtle")
             layout.addWidget(note)
             text = QPlainTextEdit(preview)
             text.setReadOnly(True)
             text.setAccessibleName("Action preview")
             layout.addWidget(text, 1)
             buttons = QHBoxLayout()
+            buttons.setSpacing(8)
             reject = QPushButton("Reject")
             reject.setDefault(True)
             reject.setAutoDefault(True)
             approve = QPushButton("Approve")
+            approve.setObjectName("primary")
             reject.clicked.connect(self.reject)
             approve.clicked.connect(self._approve)
             buttons.addStretch(1)
@@ -523,6 +563,8 @@ if QT_AVAILABLE:
             self.setMinimumSize(640, 480)
             self.consented = False
             layout = QVBoxLayout(self)
+            layout.setContentsMargins(24, 22, 24, 22)
+            layout.setSpacing(10)
             title = QLabel("SUPPORT BUNDLE PREVIEW")
             title.setObjectName("dialogTitle")
             layout.addWidget(title)
@@ -534,8 +576,10 @@ if QT_AVAILABLE:
                 "I reviewed this preview and consent to writing this local bundle.")
             layout.addWidget(self.checkbox)
             buttons = QHBoxLayout()
+            buttons.setSpacing(8)
             cancel = QPushButton("Cancel")
             export = QPushButton("Export")
+            export.setObjectName("primary")
             export.setEnabled(False)
             self.checkbox.toggled.connect(export.setEnabled)
             cancel.clicked.connect(self.reject)
@@ -566,6 +610,8 @@ if QT_AVAILABLE:
             super().__init__(parent)
             self.report = None
             layout = QVBoxLayout(self)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(10)
             header = QHBoxLayout()
             self.title = QLabel("No report selected")
             self.title.setObjectName("pageTitle")
@@ -689,13 +735,23 @@ if QT_AVAILABLE:
         def __init__(self, parent=None):
             super().__init__(parent)
             layout = QVBoxLayout(self)
+            layout.setContentsMargins(28, 24, 28, 24)
+            layout.setSpacing(14)
+            hero = QFrame()
+            hero.setObjectName("hero")
+            hero_layout = QVBoxLayout(hero)
+            hero_layout.setContentsMargins(20, 16, 20, 16)
+            hero_layout.setSpacing(4)
             title = QLabel("Welcome to pcaid")
             title.setObjectName("heroTitle")
-            layout.addWidget(title)
+            hero_layout.addWidget(title)
             subtitle = QLabel("Local PC troubleshooting. Your problem stays on this computer.")
-            subtitle.setObjectName("subtle")
-            layout.addWidget(subtitle)
+            subtitle.setObjectName("heroSubtle")
+            subtitle.setWordWrap(True)
+            hero_layout.addWidget(subtitle)
+            layout.addWidget(hero)
             cards = QHBoxLayout()
+            cards.setSpacing(12)
             self.mode_value = QLabel("Employee")
             self.ollama_value = QLabel("Checking...")
             self.model_value = QLabel("Checking...")
@@ -705,10 +761,13 @@ if QT_AVAILABLE:
                 box = QFrame()
                 box.setObjectName("card")
                 box_layout = QVBoxLayout(box)
-                caption = QLabel(label)
-                caption.setObjectName("subtle")
+                box_layout.setContentsMargins(16, 12, 16, 12)
+                box_layout.setSpacing(4)
+                caption = QLabel(label.upper())
+                caption.setObjectName("cardCaption")
                 box_layout.addWidget(caption)
                 widget.setWordWrap(True)
+                widget.setObjectName("cardValue")
                 box_layout.addWidget(widget)
                 cards.addWidget(box)
             layout.addLayout(cards)
@@ -716,9 +775,12 @@ if QT_AVAILABLE:
             question.setObjectName("sectionTitle")
             layout.addWidget(question)
             grid = QGridLayout()
+            grid.setHorizontalSpacing(12)
+            grid.setVerticalSpacing(10)
             for index, (label, description) in enumerate(CATEGORIES):
                 button = QPushButton(label)
-                button.setMinimumHeight(44)
+                button.setObjectName("categoryButton")
+                button.setMinimumHeight(46)
                 button.setAccessibleName("Start a diagnosis for: " + label)
                 button.clicked.connect(
                     lambda _checked=False, value=description, name=label:
@@ -736,13 +798,14 @@ if QT_AVAILABLE:
             layout.addWidget(self.issue)
             start = QPushButton("Start diagnosis")
             start.setObjectName("primary")
-            start.setMinimumHeight(42)
+            start.setMinimumHeight(44)
             start.clicked.connect(self._start)
             layout.addWidget(start)
             recent_title = QLabel("Recently saved reports")
             recent_title.setObjectName("sectionTitle")
             layout.addWidget(recent_title)
             self.recent = QListWidget()
+            self.recent.setObjectName("panelList")
             self.recent.setAccessibleName("Recently saved reports")
             self.recent.itemDoubleClicked.connect(self._open_recent)
             layout.addWidget(self.recent, 1)
@@ -828,6 +891,8 @@ if QT_AVAILABLE:
             super().__init__(parent)
             self._running = False
             layout = QVBoxLayout(self)
+            layout.setContentsMargins(28, 24, 28, 24)
+            layout.setSpacing(12)
             top = QHBoxLayout()
             self.issue = QLabel("")
             self.issue.setObjectName("pageTitle")
@@ -839,16 +904,25 @@ if QT_AVAILABLE:
             layout.addLayout(top)
             self.status_label = QLabel("Starting...")
             self.status_label.setWordWrap(True)
-            self.status_label.setObjectName("subtle")
+            self.status_label.setObjectName("statusBanner")
             layout.addWidget(self.status_label)
             splitter = QSplitter(Qt.Horizontal)
+            splitter.setHandleWidth(8)
             left = QWidget()
             left_layout = QVBoxLayout(left)
+            left_layout.setContentsMargins(0, 0, 8, 0)
+            left_layout.setSpacing(10)
             self.transcript = QPlainTextEdit()
             self.transcript.setReadOnly(True)
+            self.transcript.setObjectName("transcript")
+            transcript_font = QFont("DejaVu Sans Mono")
+            transcript_font.setStyleHint(QFont.Monospace)
+            transcript_font.setPointSize(10)
+            self.transcript.setFont(transcript_font)
             self.transcript.setAccessibleName("Diagnostic conversation")
             left_layout.addWidget(self.transcript, 1)
             follow = QHBoxLayout()
+            follow.setSpacing(8)
             self.followup = QLineEdit()
             self.followup.setPlaceholderText("Ask a follow-up question")
             self.followup.setAccessibleName("Follow-up question")
@@ -861,13 +935,21 @@ if QT_AVAILABLE:
             splitter.addWidget(left)
             right = QWidget()
             right_layout = QVBoxLayout(right)
+            right_layout.setContentsMargins(8, 0, 0, 0)
+            right_layout.setSpacing(10)
             checks_title = QLabel("Diagnostic progress")
             checks_title.setObjectName("sectionTitle")
             right_layout.addWidget(checks_title)
             self.checks = QTableWidget(0, 3)
             self.checks.setHorizontalHeaderLabels(["Check", "Status", "Time"])
             self.checks.horizontalHeader().setStretchLastSection(True)
+            self.checks.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+            self.checks.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+            self.checks.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
             self.checks.setEditTriggers(QAbstractItemView.NoEditTriggers)
+            self.checks.setSelectionBehavior(QAbstractItemView.SelectRows)
+            self.checks.setShowGrid(False)
+            self.checks.verticalHeader().setVisible(False)
             self.checks.setAccessibleName("Diagnostic checks and their actual status")
             right_layout.addWidget(self.checks, 1)
             self.download = QProgressBar()
@@ -878,9 +960,12 @@ if QT_AVAILABLE:
             self.download_label.setObjectName("subtle")
             right_layout.addWidget(self.download_label)
             buttons = QVBoxLayout()
+            buttons.setSpacing(8)
             self.stop = QPushButton("Stop session")
+            self.stop.setObjectName("danger")
             self.stop.clicked.connect(self._stop)
             self.view_report = QPushButton("View report")
+            self.view_report.setObjectName("primary")
             self.view_report.clicked.connect(self.view_report_requested)
             self.view_report.setEnabled(False)
             self.save = QPushButton("Save report")
@@ -938,11 +1023,22 @@ if QT_AVAILABLE:
         def set_status(self, text: str):
             self.status_label.setText(text)
 
+        @staticmethod
+        def _status_item(text: str, color: str) -> QTableWidgetItem:
+            item = QTableWidgetItem(text)
+            item.setForeground(QColor(color))
+            font = item.font()
+            font.setBold(True)
+            item.setFont(font)
+            return item
+
         def tool_started(self, display: str):
             row = self.checks.rowCount()
             self.checks.insertRow(row)
             self.checks.setItem(row, 0, QTableWidgetItem(display))
-            self.checks.setItem(row, 1, QTableWidgetItem("RUNNING"))
+            dark = QApplication.instance().palette().window().color().lightness() < 128
+            self.checks.setItem(
+                row, 1, self._status_item("RUNNING", "#60a5fa" if dark else "#2563eb"))
             self.checks.setItem(row, 2, QTableWidgetItem(""))
             self._check_rows[display] = row
             self.checks.scrollToBottom()
@@ -955,8 +1051,14 @@ if QT_AVAILABLE:
                 self.checks.insertRow(row)
                 self.checks.setItem(row, 0, QTableWidgetItem(display))
                 self._check_rows[display] = row
-            status = "DECLINED" if declined else "COMPLETE" if ok else "FAILED"
-            self.checks.setItem(row, 1, QTableWidgetItem(status))
+            dark = QApplication.instance().palette().window().color().lightness() < 128
+            if declined:
+                status, color = "DECLINED", ("#fbbf24" if dark else "#b45309")
+            elif ok:
+                status, color = "COMPLETE", ("#4ade80" if dark else "#15803d")
+            else:
+                status, color = "FAILED", ("#f87171" if dark else "#b91c1c")
+            self.checks.setItem(row, 1, self._status_item(status, color))
             self.checks.setItem(row, 2, QTableWidgetItem(f"{seconds:.2f}s"))
             if output:
                 self.append_line("\n[check output: " + display + "]\n" + output)
@@ -1002,6 +1104,8 @@ if QT_AVAILABLE:
             self.current_report = None
             self.current_entry = None
             layout = QVBoxLayout(self)
+            layout.setContentsMargins(28, 24, 28, 24)
+            layout.setSpacing(12)
             title = QLabel("Troubleshooting history")
             title.setObjectName("pageTitle")
             layout.addWidget(title)
@@ -1064,6 +1168,8 @@ if QT_AVAILABLE:
             self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
             self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
             self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+            self.table.verticalHeader().setVisible(False)
+            self.table.setShowGrid(False)
             self.table.itemSelectionChanged.connect(self._selection_changed)
             self.table.setAccessibleName("Saved reports")
             splitter.addWidget(self.table)
@@ -1073,12 +1179,15 @@ if QT_AVAILABLE:
             layout.addWidget(splitter, 1)
             actions = QHBoxLayout()
             self.open_button = QPushButton("Open selected report")
+            self.open_button.setObjectName("primary")
             self.open_button.clicked.connect(self._open_selected)
             self.export_button = QPushButton("Export selected")
             self.export_button.clicked.connect(self._export_selected)
             self.delete_button = QPushButton("Delete selected")
+            self.delete_button.setObjectName("danger")
             self.delete_button.clicked.connect(self._delete_selected)
             self.clear_button = QPushButton("Clear all history")
+            self.clear_button.setObjectName("danger")
             self.clear_button.clicked.connect(self._clear_all)
             for button in (self.open_button, self.export_button,
                            self.delete_button, self.clear_button):
@@ -1272,6 +1381,8 @@ if QT_AVAILABLE:
             super().__init__(parent)
             self.view = {}
             layout = QVBoxLayout(self)
+            layout.setContentsMargins(28, 24, 28, 24)
+            layout.setSpacing(12)
             title = QLabel("Approved models")
             title.setObjectName("pageTitle")
             layout.addWidget(title)
@@ -1295,6 +1406,8 @@ if QT_AVAILABLE:
             self.table.horizontalHeader().setStretchLastSection(True)
             self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
             self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+            self.table.verticalHeader().setVisible(False)
+            self.table.setShowGrid(False)
             self.table.setAccessibleName("Approved and installed models")
             self.table.itemSelectionChanged.connect(self._selection)
             layout.addWidget(self.table, 1)
@@ -1303,7 +1416,9 @@ if QT_AVAILABLE:
             self.detail.setObjectName("subtle")
             layout.addWidget(self.detail)
             buttons = QHBoxLayout()
+            buttons.setSpacing(8)
             self.install = QPushButton("Install selected approved model")
+            self.install.setObjectName("primary")
             self.install.setEnabled(False)
             self.install.clicked.connect(self._install)
             refresh = QPushButton("Refresh")
@@ -1420,11 +1535,16 @@ if QT_AVAILABLE:
             super().__init__(parent)
             self.settings_data = dict(settings)
             layout = QVBoxLayout(self)
+            layout.setContentsMargins(28, 24, 28, 24)
+            layout.setSpacing(12)
             title = QLabel("Settings")
             title.setObjectName("pageTitle")
             layout.addWidget(title)
             form_box = QGroupBox("Application")
             form = QFormLayout(form_box)
+            form.setContentsMargins(16, 16, 16, 16)
+            form.setHorizontalSpacing(18)
+            form.setVerticalSpacing(10)
             self.theme = QComboBox()
             self.theme.addItem("Follow system", "system")
             self.theme.addItem("Light", "light")
@@ -1456,6 +1576,7 @@ if QT_AVAILABLE:
             self.storage.setWordWrap(True)
             storage_layout.addWidget(self.storage)
             buttons = QHBoxLayout()
+            buttons.setSpacing(8)
             open_reports = QPushButton("Open report folder")
             open_reports.clicked.connect(
                 lambda: self.open_path.emit(str(Path.home() / ".pcaid" / "reports")))
@@ -1627,23 +1748,28 @@ if QT_AVAILABLE:
             outer.setSpacing(0)
             header = QFrame()
             header.setObjectName("header")
+            header.setFixedHeight(64)
             header_layout = QHBoxLayout(header)
+            header_layout.setContentsMargins(22, 0, 22, 0)
+            header_layout.setSpacing(12)
             brand = QLabel("PCAID")
             brand.setObjectName("brand")
             header_layout.addWidget(brand)
             subtitle = QLabel("Local PC troubleshooting")
-            subtitle.setObjectName("subtle")
+            subtitle.setObjectName("headerSubtle")
             header_layout.addWidget(subtitle)
             header_layout.addStretch(1)
             settings_button = QPushButton("Settings")
+            settings_button.setObjectName("headerButton")
             settings_button.clicked.connect(lambda: self.navigate("settings"))
             header_layout.addWidget(settings_button)
             outer.addWidget(header)
             body = QHBoxLayout()
             body.setContentsMargins(0, 0, 0, 0)
+            body.setSpacing(0)
             self.nav = QListWidget()
             self.nav.setObjectName("nav")
-            self.nav.setFixedWidth(190)
+            self.nav.setFixedWidth(210)
             self.nav.setAccessibleName("Main navigation")
             for label in ("Home", "New Diagnosis", "History", "Reports", "Models", "Settings"):
                 self.nav.addItem(label)
@@ -1659,13 +1785,17 @@ if QT_AVAILABLE:
             self.history_page = HistoryPage(self.history)
             self.report_page = QWidget()
             report_layout = QVBoxLayout(self.report_page)
+            report_layout.setContentsMargins(28, 24, 28, 24)
+            report_layout.setSpacing(12)
             report_title = QLabel("Reports")
             report_title.setObjectName("pageTitle")
             report_layout.addWidget(report_title)
             self.report_panel = ReportPanel()
             report_layout.addWidget(self.report_panel, 1)
             report_buttons = QHBoxLayout()
+            report_buttons.setSpacing(8)
             self.report_save = QPushButton("Save report to history")
+            self.report_save.setObjectName("primary")
             self.report_save.setEnabled(False)
             self.report_save.clicked.connect(self.save_report)
             self.report_export = QPushButton("Export support bundle")
@@ -2103,11 +2233,266 @@ if QT_AVAILABLE:
             event.accept()
 
 
+    def _theme_stylesheet(dark: bool) -> str:
+        """Shared, restrained QSS for the light and dark palettes."""
+        if dark:
+            colors = {
+                "window": "#171a1f", "base": "#101216", "surface": "#1c2026",
+                "elevated": "#252a31", "hover": "#2d343d", "border": "#2b3037",
+                "border_strong": "#3a414a", "text": "#e7e9ec", "muted": "#aab1bb",
+                "subtle": "#8f98a3", "accent": "#2f6f9f", "accent_hover": "#3b82b8",
+                "accent_soft": "#25313d", "hero": "#1a2430", "hero_border": "#2b3a4a",
+                "banner": "#1d2a35", "banner_border": "#2c4355", "banner_accent": "#60a5fa",
+                "danger": "#b91c1c", "danger_hover": "#dc2626", "danger_text": "#ff8a8a",
+                "warning": "#ffb86b", "selection": "#2f5373", "selection_text": "#ffffff",
+                "disabled": "#747b85", "nav": "#12151a", "field": "#15191f",
+            }
+        else:
+            colors = {
+                "window": "#f6f7f9", "base": "#ffffff", "surface": "#ffffff",
+                "elevated": "#f7f8fa", "hover": "#e9edf2", "border": "#d7dce2",
+                "border_strong": "#b9c1ca", "text": "#1f2933", "muted": "#5d6570",
+                "subtle": "#6f7883", "accent": "#2f6f9f", "accent_hover": "#255d86",
+                "accent_soft": "#dbe5ee", "hero": "#eef5fb", "hero_border": "#cfe0ee",
+                "banner": "#eef5fb", "banner_border": "#c7dceb", "banner_accent": "#2f6f9f",
+                "danger": "#b91c1c", "danger_hover": "#991b1b", "danger_text": "#991b1b",
+                "warning": "#9a5b00", "selection": "#cfe0ee", "selection_text": "#17202a",
+                "disabled": "#9aa1aa", "nav": "#eef1f4", "field": "#ffffff",
+            }
+        c = colors
+        return f"""
+            QWidget {{ font-size: 14px; }}
+            QMainWindow, QDialog {{ background: {c['window']}; }}
+            QFrame#header {{
+                background: {c['base']};
+                border-bottom: 1px solid {c['border']};
+            }}
+            QLabel#brand {{
+                font-size: 20px; font-weight: 700; letter-spacing: 2px;
+                color: {c['accent']};
+            }}
+            QLabel#headerSubtle {{ color: {c['muted']}; }}
+            QPushButton#headerButton {{ padding: 6px 12px; }}
+            QLabel#heroTitle {{ font-size: 26px; font-weight: 650; color: {c['text']}; }}
+            QLabel#heroSubtle {{ color: {c['muted']}; font-size: 14px; }}
+            QLabel#pageTitle {{ font-size: 21px; font-weight: 650; color: {c['text']}; }}
+            QLabel#sectionTitle {{
+                font-size: 15px; font-weight: 600; color: {c['text']};
+                margin-top: 4px;
+            }}
+            QLabel#dialogTitle {{ font-size: 17px; font-weight: 650; color: {c['text']}; }}
+            QLabel#subtle {{ color: {c['muted']}; }}
+            QLabel#cardCaption {{
+                color: {c['subtle']}; font-size: 11px; font-weight: 600;
+                letter-spacing: 1px;
+            }}
+            QLabel#cardValue {{ color: {c['text']}; font-weight: 600; }}
+            QLabel#warning {{ color: {c['warning']}; }}
+            QLabel#badge {{
+                background: {c['accent_soft']}; color: {c['text']};
+                padding: 4px 10px; border-radius: 4px; font-weight: 600;
+            }}
+            QLabel#statusBanner {{
+                background: {c['banner']};
+                border: 1px solid {c['banner_border']};
+                border-left: 3px solid {c['banner_accent']};
+                border-radius: 6px;
+                padding: 9px 12px;
+                color: {c['text']};
+            }}
+            QFrame#hero {{
+                background: {c['hero']};
+                border: 1px solid {c['hero_border']};
+                border-radius: 10px;
+            }}
+            QFrame#card {{
+                background: {c['surface']};
+                border: 1px solid {c['border']};
+                border-radius: 8px;
+            }}
+            QListWidget#nav {{
+                background: {c['nav']};
+                border: none;
+                border-right: 1px solid {c['border']};
+                padding-top: 10px;
+                outline: 0;
+            }}
+            QListWidget#nav::item {{
+                padding: 11px 16px; margin: 2px 8px; border-radius: 6px;
+                color: {c['text']};
+            }}
+            QListWidget#nav::item:hover {{ background: {c['hover']}; }}
+            QListWidget#nav::item:selected {{
+                background: {c['accent_soft']};
+                color: {c['selection_text']};
+                font-weight: 600;
+            }}
+            QListWidget#panelList {{
+                border: 1px solid {c['border']};
+                border-radius: 8px;
+                background: {c['base']};
+                padding: 4px;
+            }}
+            QListWidget#panelList::item {{ padding: 7px 8px; border-radius: 4px; }}
+            QListWidget#panelList::item:hover {{ background: {c['hover']}; }}
+            QPushButton {{
+                padding: 6px 14px;
+                min-height: 18px;
+                border: 1px solid {c['border_strong']};
+                border-radius: 6px;
+                background: {c['elevated']};
+                color: {c['text']};
+            }}
+            QPushButton:hover {{ background: {c['hover']}; }}
+            QPushButton:pressed {{ background: {c['accent_soft']}; }}
+            QPushButton:focus {{ border: 1px solid {c['accent']}; }}
+            QPushButton:disabled {{
+                color: {c['disabled']};
+                border-color: {c['border']};
+                background: {c['surface']};
+            }}
+            QPushButton#primary {{
+                background: {c['accent']};
+                border-color: {c['accent']};
+                color: #ffffff;
+                font-weight: 600;
+            }}
+            QPushButton#primary:hover {{
+                background: {c['accent_hover']};
+                border-color: {c['accent_hover']};
+            }}
+            QPushButton#primary:disabled {{
+                background: {c['accent_soft']};
+                border-color: {c['border']};
+                color: {c['disabled']};
+            }}
+            QPushButton#danger {{
+                color: {c['danger_text']};
+                border-color: {c['danger']};
+                background: transparent;
+                font-weight: 600;
+            }}
+            QPushButton#danger:hover {{
+                background: {c['danger']};
+                border-color: {c['danger_hover']};
+                color: #ffffff;
+            }}
+            QPushButton#danger:disabled {{ color: {c['disabled']}; border-color: {c['border']}; }}
+            QPushButton#categoryButton {{
+                text-align: left;
+                padding: 10px 14px;
+                background: {c['surface']};
+                border-color: {c['border']};
+                font-weight: 500;
+            }}
+            QPushButton#categoryButton:hover {{
+                background: {c['hover']};
+                border-color: {c['accent']};
+            }}
+            QPushButton#optionButton {{
+                text-align: left;
+                padding: 9px 14px;
+            }}
+            QLineEdit, QComboBox, QSpinBox, QDateEdit {{
+                background: {c['field']};
+                color: {c['text']};
+                border: 1px solid {c['border_strong']};
+                border-radius: 6px;
+                padding: 6px 9px;
+                selection-background-color: {c['selection']};
+                selection-color: {c['selection_text']};
+            }}
+            QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDateEdit:focus {{
+                border: 1px solid {c['accent']};
+            }}
+            QPlainTextEdit, QTextBrowser, QTableWidget, QTreeWidget, QListWidget {{
+                background: {c['base']};
+                color: {c['text']};
+                border: 1px solid {c['border']};
+                border-radius: 6px;
+                selection-background-color: {c['selection']};
+                selection-color: {c['selection_text']};
+            }}
+            QPlainTextEdit#transcript {{
+                padding: 10px;
+                font-size: 14px;
+            }}
+            QTableWidget::item {{ padding: 6px 8px; }}
+            QTableWidget::item:selected, QTreeWidget::item:selected,
+            QListWidget::item:selected {{
+                background: {c['selection']};
+                color: {c['selection_text']};
+            }}
+            QHeaderView::section {{
+                background: {c['surface']};
+                color: {c['muted']};
+                border: none;
+                border-bottom: 1px solid {c['border']};
+                padding: 7px 8px;
+                font-weight: 600;
+            }}
+            QTabWidget::pane {{
+                border: 1px solid {c['border']};
+                border-radius: 6px;
+                background: {c['base']};
+            }}
+            QTabBar::tab {{
+                padding: 7px 14px;
+                margin-right: 2px;
+                border: 1px solid transparent;
+                border-bottom: 2px solid transparent;
+                background: transparent;
+                color: {c['muted']};
+            }}
+            QTabBar::tab:hover {{ color: {c['text']}; }}
+            QTabBar::tab:selected {{
+                color: {c['accent']};
+                border-bottom: 2px solid {c['accent']};
+                font-weight: 600;
+            }}
+            QGroupBox {{
+                border: 1px solid {c['border']};
+                border-radius: 8px;
+                margin-top: 10px;
+                padding-top: 8px;
+                font-weight: 600;
+                color: {c['text']};
+            }}
+            QGroupBox::title {{
+                subcontrol-origin: margin;
+                subcontrol-position: top left;
+                left: 12px;
+                padding: 0 5px;
+            }}
+            QSplitter::handle {{ background: {c['border']}; }}
+            QProgressBar {{
+                border: 1px solid {c['border']};
+                border-radius: 5px;
+                background: {c['base']};
+                text-align: center;
+                color: {c['text']};
+            }}
+            QProgressBar::chunk {{ background: {c['accent']}; border-radius: 4px; }}
+            QStatusBar {{
+                background: {c['base']};
+                border-top: 1px solid {c['border']};
+                color: {c['muted']};
+            }}
+            QStatusBar QLabel {{ color: {c['muted']}; padding: 0 6px; }}
+            QToolTip {{
+                background: {c['elevated']};
+                color: {c['text']};
+                border: 1px solid {c['border_strong']};
+                padding: 4px;
+            }}
+        """
+
     def apply_theme(app, theme: str):
         """A restrained neutral theme; status always has a text label, not just colour."""
         from PySide6.QtWidgets import QStyleFactory
         app.setStyle(QStyleFactory.create("Fusion"))
-        if theme == "dark":
+        dark = theme == "dark"
+        if dark:
             palette = QPalette()
             palette.setColor(QPalette.Window, QColor("#171a1f"))
             palette.setColor(QPalette.WindowText, QColor("#e7e9ec"))
@@ -2124,67 +2509,9 @@ if QT_AVAILABLE:
             palette.setColor(QPalette.Disabled, QPalette.Text, QColor("#8a9099"))
             palette.setColor(QPalette.Disabled, QPalette.ButtonText, QColor("#8a9099"))
             app.setPalette(palette)
-            app.setStyleSheet("""
-                QWidget { font-size: 14px; }
-                QFrame#header { background: #101216; border-bottom: 1px solid #2b3037; }
-                QLabel#brand { font-size: 20px; font-weight: 700; letter-spacing: 2px; }
-                QLabel#heroTitle { font-size: 26px; font-weight: 650; }
-                QLabel#pageTitle { font-size: 21px; font-weight: 650; }
-                QLabel#sectionTitle { font-size: 16px; font-weight: 600; margin-top: 6px; }
-                QLabel#dialogTitle { font-size: 17px; font-weight: 650; }
-                QLabel#subtle { color: #aab1bb; }
-                QLabel#warning { color: #ffb86b; }
-                QLabel#badge { background: #25313d; padding: 4px 10px; border-radius: 4px; }
-                QFrame#card { background: #1c2026; border: 1px solid #2b3037; border-radius: 6px; padding: 8px; }
-                QListWidget#nav { background: #12151a; border: none; padding-top: 8px; }
-                QListWidget#nav::item { padding: 12px 16px; margin: 2px 8px; border-radius: 5px; }
-                QListWidget#nav::item:selected { background: #25313d; }
-                QPushButton { padding: 6px 12px; border: 1px solid #3a414a; border-radius: 5px; background: #252a31; }
-                QPushButton:hover { background: #2d343d; }
-                QPushButton:disabled { color: #747b85; border-color: #2a2f36; }
-                QPushButton#primary { background: #2f6f9f; border-color: #2f6f9f; font-weight: 600; }
-                QPushButton#primary:hover { background: #3b82b8; }
-                QPlainTextEdit, QTextBrowser, QTableWidget, QTreeWidget, QListWidget {
-                    background: #101216; border: 1px solid #2b3037; }
-                QTabWidget::pane { border: 1px solid #2b3037; }
-                QHeaderView::section { background: #1c2026; border: 1px solid #2b3037; padding: 5px; }
-            """)
-        elif theme == "light":
-            app.setPalette(app.style().standardPalette())
-            app.setStyleSheet("""
-                QWidget { font-size: 14px; }
-                QLabel#brand { font-size: 20px; font-weight: 700; letter-spacing: 2px; }
-                QLabel#heroTitle { font-size: 26px; font-weight: 650; }
-                QLabel#pageTitle { font-size: 21px; font-weight: 650; }
-                QLabel#sectionTitle { font-size: 16px; font-weight: 600; margin-top: 6px; }
-                QLabel#subtle { color: #5d6570; }
-                QLabel#warning { color: #9a5b00; }
-                QLabel#badge { background: #e9eef4; padding: 4px 10px; border-radius: 4px; }
-                QFrame#card { background: #f5f7f9; border: 1px solid #d7dce2; border-radius: 6px; padding: 8px; }
-                QListWidget#nav { background: #eef1f4; border: none; padding-top: 8px; }
-                QListWidget#nav::item { padding: 12px 16px; margin: 2px 8px; border-radius: 5px; }
-                QListWidget#nav::item:selected { background: #dbe5ee; }
-                QPushButton { padding: 6px 12px; border: 1px solid #b9c1ca; border-radius: 5px; background: #f7f8fa; }
-                QPushButton:hover { background: #e9edf2; }
-                QPushButton#primary { background: #2f6f9f; color: white; border-color: #2f6f9f; font-weight: 600; }
-            """)
         else:
             app.setPalette(app.style().standardPalette())
-            app.setStyleSheet("""
-                QWidget { font-size: 14px; }
-                QLabel#brand { font-size: 20px; font-weight: 700; letter-spacing: 2px; }
-                QLabel#heroTitle { font-size: 26px; font-weight: 650; }
-                QLabel#pageTitle { font-size: 21px; font-weight: 650; }
-                QLabel#sectionTitle { font-size: 16px; font-weight: 600; margin-top: 6px; }
-                QLabel#subtle { color: #5d6570; }
-                QLabel#warning { color: #9a5b00; }
-                QFrame#card { background: #f5f7f9; border: 1px solid #d7dce2; border-radius: 6px; padding: 8px; }
-                QListWidget#nav { background: #eef1f4; border: none; padding-top: 8px; }
-                QListWidget#nav::item { padding: 12px 16px; margin: 2px 8px; border-radius: 5px; }
-                QListWidget#nav::item:selected { background: #dbe5ee; }
-                QPushButton { padding: 6px 12px; border: 1px solid #b9c1ca; border-radius: 5px; background: #f7f8fa; }
-                QPushButton#primary { background: #2f6f9f; color: white; border-color: #2f6f9f; font-weight: 600; }
-            """)
+        app.setStyleSheet(_theme_stylesheet(dark))
 
 
     def main(argv=None) -> int:

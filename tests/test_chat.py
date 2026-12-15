@@ -88,7 +88,40 @@ class SetupTests(ChatTestCase):
         self.assertEqual(code, 1)
         self.assertIn("could not load the model", text)
         self.assertIn("not enough memory", text)
+        self.assertIn("ran out of memory", text)
+        self.assertIn("Try a smaller model", text)
         self.assertNotIn("GPU or driver fault", text)
+        logs = list(Path(self.log_dir).glob("session-*.log"))
+        self.assertTrue(logs)
+        self.assertIn("model_unavailable",
+                      logs[0].read_text(encoding="utf-8"))
+
+    def test_runtime_out_of_memory_mid_turn_explains_and_keeps_the_chat(self):
+        fake = self.start(script=[
+            {"content_chunks": ["Partial answer"],
+             "error": "CUDA error\nCUDA error: out of memory"},
+            {"content": "Recovered answer."},
+        ])
+        code, text = self.run_chat(fake, ["my", "PC", "is", "slow"],
+                                   ["next question", "/exit"])
+        self.assertEqual(code, 0)
+        self.assertIn("CUDA error: out of memory", text)
+        self.assertIn("ran out of memory", text)
+        self.assertIn("unfinished question was discarded", text)
+        self.assertIn("Try a smaller model", text)
+        self.assertIn("Recovered answer.", text)
+        self.assertNotIn("GPU or driver fault", text)
+        requests = fake.chat_requests()
+        self.assertEqual(len(requests), 2)
+        # The failed turn was rolled back, not sent again as history.
+        second_history = requests[1]["messages"]
+        self.assertNotIn("my PC is slow", [m.get("content") for m in second_history])
+        self.assertNotIn("Partial answer", [m.get("content") for m in second_history])
+        logs = list(Path(self.log_dir).glob("session-*.log"))
+        self.assertTrue(logs)
+        log_text = logs[0].read_text(encoding="utf-8")
+        self.assertIn("chat_error", log_text)
+        self.assertIn("out of memory", log_text)
 
     def test_a_cuda_load_failure_gets_a_gpu_fault_hint(self):
         fake = self.start(preload_error=(
@@ -301,6 +334,7 @@ class GpuHintTests(unittest.TestCase):
 
     def test_ordinary_failures_are_left_alone(self):
         self.assertEqual(chat._gpu_fault_hint("not enough memory to load model"), "")
+        self.assertEqual(chat._gpu_fault_hint("CUDA error: out of memory"), "")
         self.assertEqual(chat._gpu_fault_hint(""), "")
 
 

@@ -13,6 +13,7 @@ from unittest import mock
 
 from pcaid.ollama_client import (ChatChunk, ChatStats, OllamaClient, OllamaError,
                                  ToolCall, _capability_list, _tool_calls_from,
+                                 is_out_of_memory, out_of_memory_hint,
                                  parse_version, version_at_least)
 from fake_ollama import FakeOllama
 
@@ -218,6 +219,15 @@ class ClientTests(unittest.TestCase):
         _, client = self.start(error_after_first_chunk="model runner crashed")
         with self.assertRaisesRegex(OllamaError, "model runner crashed"):
             read_all(client.chat_stream("qwen3.5:4b", MESSAGES, 1000))
+
+    def test_out_of_memory_is_distinct_from_a_gpu_fault(self):
+        self.assertTrue(is_out_of_memory("CUDA error\nCUDA error: out of memory"))
+        self.assertTrue(is_out_of_memory("not enough memory to load model"))
+        self.assertFalse(is_out_of_memory(
+            "cudaMalloc failed: CUDA-capable device(s) is/are busy or unavailable"))
+        self.assertIn("Try a smaller model",
+                      out_of_memory_hint("CUDA error: out of memory"))
+        self.assertEqual(out_of_memory_hint("model runner crashed"), "")
 
     def test_server_not_running(self):
         probe = socket.socket()

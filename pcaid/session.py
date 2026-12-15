@@ -16,7 +16,12 @@ Context management (see PROJECT.md):
     dropped.
   * History is a list of whole turns. A turn starts with a user message and
     includes the assistant/tool messages that belong to it.
-  * Over budget: the oldest whole turn is dropped, repeatedly.
+  * Over budget: first, verbose check results in older turns are compacted to
+    their short summary, and long older answers are shortened. This keeps
+    useful conversation memory available for much longer without spending the
+    context window on repeated raw measurements.
+  * If it still does not fit, the oldest whole turn is dropped, repeatedly. A
+    short summary of dropped turns is kept in the system message (bounded).
   * The user's problem is the first user message. When its turn is dropped,
     or after /reset, it is added to the system message.
   * If one question plus its tool results cannot fit even alone, the whole
@@ -39,6 +44,17 @@ CONTEXT_BUDGET_FRACTION = 0.75   # the rest is left free for the model's answer
 CHARS_PER_TOKEN = 3.0            # English is about 4, logs and paths are denser
 MESSAGE_OVERHEAD_TOKENS = 4      # role markers and separators
 DEFAULT_MAX_TOOL_CALLS = 6
+
+# Context upkeep. Older tool results are replaced by a short summary instead of
+# staying in the prompt at full length; long older answers are shortened too.
+# The newest tool result in the active turn is never compacted before it is
+# used, so the model always reasons over the fresh measurement.
+TOOL_RESULT_KEEP_CHARS = 700
+ASSISTANT_ANSWER_KEEP_CHARS = 1200
+DROPPED_SUMMARY_MAX_CHARS = 1200
+TOOL_SHORTENED_MARKER = "\n[output shortened to save context]"
+ANSWER_SHORTENED_MARKER = "\n[earlier answer shortened to save context]"
+DROPPED_SUMMARY_HEADER = "DROPPED CONVERSATION SUMMARY (older turns were shortened):"
 
 
 class MessageTooLong(Exception):
@@ -108,6 +124,92 @@ def _message_tokens(message: dict) -> int:
     return total
 
 
+def _one_line(text, limit: int = 180) -> str:
+    """Collapse whitespace for a short summary note."""
+    compact = " ".join(str(text or "").split())
+    if len(compact) <= limit:
+        return compact
+    return compact[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _shorten_text(text: str, limit: int, marker: str) -> str:
+    if len(text) <= limit:
+        return text
+    body = text[: -len(marker)] if marker and text.endswith(marker) else text
+    keep = max(1, limit - len(marker))
+    return body[:keep].rstrip() + marker
+
+
+def _structured_tool_summary(parsed: dict) -> str:
+    """Pull the small, useful facts out of a structured check result."""
+    data = parsed.get("data")
+    summary = None
+    if isinstance(data, dict):
+        summary = data.get("summary")
+    if not summary:
+        summary = parsed.get("summary")
+    pieces = []
+    if summary:
+        pieces.append(_one_line(summary, 240))
+    status = parsed.get("status")
+    if status:
+        pieces.append("status: " + str(status))
+    for key in ("warnings", "errors"):
+        values = parsed.get(key)
+        if isinstance(values, list) and values:
+            shown = "; ".join(_one_line(item, 120) for item in values[:2])
+            more = f" (+{len(values) - 2} more)" if len(values) > 2 else ""
+            pieces.append(f"{key}: {shown}{more}")
+    return " | ".join(pieces)
+
+
+def compact_tool_content(content: str, limit: int = TOOL_RESULT_KEEP_CHARS) -> str:
+    """Keep an older check result useful but small.
+
+    Structured diagnostics are reduced to their human summary, status and
+    warnings/errors; plain text is truncated. Newer measurements stay intact
+    until the context budget actually needs room.
+    """
+    text = str(content or "")
+    if len(text) <= limit:
+        return text
+    replacement = ""
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        parsed = None
+    if isinstance(parsed, dict):
+        replacement = _structured_tool_summary(parsed)
+    if replacement and len(replacement) < len(text):
+        text = replacement
+    if len(text) <= limit:
+        return text
+    return _shorten_text(text, limit, TOOL_SHORTENED_MARKER)
+
+
+def shorten_answer_content(content: str, limit: int = ASSISTANT_ANSWER_KEEP_CHARS) -> str:
+    return _shorten_text(str(content or ""), limit, ANSWER_SHORTENED_MARKER)
+
+
+def summarize_turn(turn: list, limit: int = 220) -> str:
+    """One compact line for a turn that is about to leave the history."""
+    pieces = []
+    for message in turn:
+        role = message.get("role")
+        content = str(message.get("content") or "").strip()
+        if not content:
+            continue
+        if role == "user":
+            pieces.append("User: " + _one_line(content, 100))
+        elif role == "assistant":
+            pieces.append("Answer: " + _one_line(content, 140))
+        elif role == "tool":
+            compact = compact_tool_content(content, 180)
+            label = message.get("tool_name") or "check"
+            pieces.append(f"{label}: " + _one_line(compact, 120))
+    return _one_line(" | ".join(pieces), limit)
+
+
 def split_turns(history: list) -> list:
     """Split a flat message list into turns, each starting with a user message."""
     turns = []
@@ -158,6 +260,7 @@ class Session:
         self.max_tool_calls = max_tool_calls
         self.history: list = []          # user, assistant and tool messages
         self.dropped_messages = 0        # total messages dropped to fit the context
+        self._summaries: list = []       # short notes from dropped turns
         self.tool_calls_used = 0         # for the current question
         self.last_tool_calls = 0         # for the last finished question
         self.started = True
@@ -171,19 +274,43 @@ class Session:
 
     @property
     def system_prompt(self) -> str:
+        prompt = self.base_prompt
         if self.issue_in_prompt:
-            return with_original_problem(self.base_prompt, self.issue)
-        return self.base_prompt
+            prompt = with_original_problem(prompt, self.issue)
+        if self._summaries:
+            prompt = (prompt.rstrip() + "\n\n" + DROPPED_SUMMARY_HEADER + "\n- "
+                      + "\n- ".join(self._summaries) + "\n")
+        return prompt
+
+    def _summary_char_limit(self) -> int:
+        """Bound the dropped-turn summary, scaled to tiny test contexts."""
+        return min(DROPPED_SUMMARY_MAX_CHARS,
+                   max(120, int(self.num_ctx * 0.15)))
+
+    def _remember_dropped_turn(self, turn: list) -> None:
+        summary = summarize_turn(turn)
+        if not summary:
+            return
+        self._summaries.append(summary)
+        limit = self._summary_char_limit()
+        while len(self._summaries) > 1 and sum(
+                len(item) + 3 for item in self._summaries) > limit:
+            self._summaries.pop(0)
+        while sum(len(item) + 3 for item in self._summaries) > limit:
+            self._summaries[0] = self._summaries[0][:max(1, limit - 3)].rstrip()
 
     @property
     def history_budget(self) -> int:
         """Tokens available for history, after the system message and answer room.
 
-        Room for the original-problem note is always reserved, so the budget
-        does not shrink in the middle of a conversation.
+        Room for the original-problem note and the bounded dropped-turn summary
+        is always reserved, so the budget does not shrink in the middle of a
+        conversation.
         """
         largest_prompt = with_original_problem(self.base_prompt, self.issue)
-        return int(self.num_ctx * CONTEXT_BUDGET_FRACTION) - estimate_tokens(largest_prompt)
+        summary_note = DROPPED_SUMMARY_HEADER + "\n- " + ("x" * self._summary_char_limit())
+        return (int(self.num_ctx * CONTEXT_BUDGET_FRACTION)
+                - estimate_tokens(largest_prompt) - estimate_tokens(summary_note))
 
     def estimated_tokens(self) -> int:
         return estimate_tokens(self.system_prompt) + sum(
@@ -195,19 +322,63 @@ class Session:
         self.history.clear()
         self.issue_in_prompt = True
         self.dropped_messages = 0
+        self._summaries.clear()
+
+    @staticmethod
+    def _copy_with_content(message: dict, content: str) -> dict:
+        # Always copy the dict: a failed/abandoned turn restores the snapshot
+        # list, whose message objects must not have been mutated in place.
+        updated = dict(message)
+        updated["content"] = content
+        return updated
+
+    def _compact_history(self, turns: list) -> None:
+        """Shorten older tool output and long answers before dropping turns."""
+        for index, turn in enumerate(turns):
+            is_newest = index == len(turns) - 1
+            tool_positions = [position for position, message in enumerate(turn)
+                              if message.get("role") == "tool"]
+            latest_tool = tool_positions[-1] if tool_positions else None
+            for position, message in enumerate(turn):
+                role = message.get("role")
+                content = str(message.get("content") or "")
+                if role == "tool":
+                    # Keep the newest tool result of the active turn intact so
+                    # the model always sees the fresh measurement in full.
+                    if is_newest and position == latest_tool:
+                        continue
+                    compacted = compact_tool_content(content)
+                    if compacted != content:
+                        turn[position] = self._copy_with_content(message, compacted)
+                elif role == "assistant" and not is_newest:
+                    shortened = shorten_answer_content(content)
+                    if shortened != content:
+                        turn[position] = self._copy_with_content(message, shortened)
 
     def _fit(self) -> None:
-        """Drop old turns; raise ContextFull if the newest turn alone is too big."""
+        """Compact or drop old turns; raise ContextFull if the newest turn alone is too big."""
         turns = split_turns(self.history)
         total = sum(_message_tokens(message) for message in self.history)
-        while total > self.history_budget and len(turns) > 1:
+        budget = self.history_budget
+        if total > budget:
+            # Work on copies so the snapshot in _run stays untouched if the
+            # turn is later cancelled or fails. Compaction also applies to
+            # earlier tool results inside the active turn: a question with
+            # several verbose checks must not be dropped while older results
+            # could be shortened to their summaries.
+            turns = [list(turn) for turn in turns]
+            self._compact_history(turns)
+            total = sum(_message_tokens(message)
+                        for turn in turns for message in turn)
+        while total > budget and len(turns) > 1:
             oldest = turns.pop(0)
             removed = sum(_message_tokens(message) for message in oldest)
             total -= removed
             self.dropped_messages += len(oldest)
             self.issue_in_prompt = True
+            self._remember_dropped_turn(oldest)
         self.history = [message for turn in turns for message in turn]
-        if total > self.history_budget:
+        if total > budget:
             raise ContextFull()
 
     # -- asking -------------------------------------------------------------
@@ -228,6 +399,7 @@ class Session:
 
     def _run(self, user_text: str) -> Iterator[Event]:
         snapshot = list(self.history)
+        summaries_before = list(self._summaries)
         dropped_before = self.dropped_messages
         issue_before = self.issue_in_prompt
         self.history.append({"role": "user", "content": user_text})
@@ -347,6 +519,7 @@ class Session:
         finally:
             if not completed:
                 self.history = snapshot
+                self._summaries = summaries_before
                 self.dropped_messages = dropped_before
                 self.issue_in_prompt = issue_before
 

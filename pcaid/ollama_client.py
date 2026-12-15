@@ -35,6 +35,39 @@ class OllamaError(Exception):
     """A problem talking to Ollama. The message is written to be shown to the user."""
 
 
+def is_out_of_memory(message: str) -> bool:
+    """True when an Ollama/runtime error is a memory shortage, not a GPU fault."""
+    lowered = (message or "").lower()
+    if not lowered:
+        return False
+    markers = (
+        "out of memory",
+        "not enough memory",
+        "insufficient memory",
+        "cannot allocate memory",
+        "memory allocation failed",
+        "failed to allocate cuda",
+        "failed to allocate gpu",
+    )
+    return any(marker in lowered for marker in markers)
+
+
+def out_of_memory_hint(message: str) -> str:
+    """Actionable advice for an out-of-memory error from Ollama or llama.cpp."""
+    if not is_out_of_memory(message):
+        return ""
+    return (
+        "The model ran out of memory while loading or answering.\n"
+        "  - If this happened during an answer, the unfinished question was "
+        "discarded; earlier answers are kept.\n"
+        "  - Try a smaller model (CLI: --light or --model qwen3.5:4b; desktop: "
+        "choose the lightest model in Settings).\n"
+        "  - Close other programs using the GPU or free memory, then try again.\n"
+        "  - On NVIDIA, check nvidia-smi for other processes; if Ollama is pinned "
+        "to a busy card, point it at a card with enough free VRAM and restart it."
+    )
+
+
 def parse_version(text: Any) -> Optional[tuple]:
     """Parse '0.40.19' into (0, 40, 19). Return None if it is not a version."""
     match = re.match(r"^\s*(\d+)\.(\d+)(?:\.(\d+))?", str(text or ""))

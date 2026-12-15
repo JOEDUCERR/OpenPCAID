@@ -1,6 +1,6 @@
 # PROJECT.md: pcaid (working name)
 
-_Last updated: 2026-12-08_
+_Last updated: 2026-12-16_
 
 > Update rule: this file is updated at the end of **every** completed piece of work
 > (new file, change, test result, decision). Newest log entry goes first.
@@ -55,7 +55,11 @@ IT experience.
 | Context window is always set explicitly (`num_ctx`); default 8192 | Done; value Proposed (tune) |
 | System message = rules + OS/shell + PC facts; sent every time, never trimmed | Done |
 | The problem is the first user message; added to the system message once trimmed or after `/reset` | Done |
-| History is whole turns; oldest turns dropped first; budget 75% of `num_ctx` | Done |
+| History is whole turns; oldest turns are dropped only after compaction; budget 75% of `num_ctx` minus prompt and reserved summary | Done |
+| Context upkeep compacts older verbose tool results to summaries and shortens long older answers before dropping turns; bounded summary of dropped turns stays in system prompt | Done (post-Phase-3 fix) |
+| GUI uses one shared Fusion QSS for system/light/dark palettes with card/hero/banner hierarchy, accessible text+colour statuses and clearer spacing | Done (post-Phase-3 polish) |
+| GPU memory estimates include Ollama's conservative multimodal-projector overhead for vision models; 9B is not auto-selected on ~11 GB cards | Done (post-Phase-3 fix) |
+| OOM errors are distinguished from GPU/driver faults, give recovery advice, roll back the failed turn and are logged (`chat_error`) | Done (post-Phase-3 fix) |
 | Token counts are estimates (characters / 3, pessimistic) | Done |
 | Prompt states the OS and shell, forbids other systems' tools, asks for plain text | Done |
 | Thinking is switched off by default when the model allows it; `--think on` enables it | Done (real-model check pending) |
@@ -211,14 +215,18 @@ Commands (from the project root):
   `--report-dir`, `--yes`, `--overwrite`, `--plain`
 - `python -m pcaid.profiler` (summary), `--json`, `--no-network`
 - `python -m pcaid.selector` (probe this PC, auto), `--light`, `--heavy`, `--ctx N`, `--table`, `--profile FILE`
-- `python -m unittest discover -s tests -v` (413 tests, about four seconds)
+- `python -m unittest discover -s tests -v` (425 tests, about four seconds)
 - `python -m evals.run_evals --model qwen3.5:4b` (real model required)
 
 ## 6. Selector rules (current)
 
 1. The selector estimates memory from the model itself:
    `weights + KV cache + runtime overhead + OS/GPU reserve`. The KV cache grows
-   with `--ctx` (default 8192). All figures are estimates, not measurements.
+   with `--ctx` (default 8192). For GPU mode, multimodal models add a
+   conservative `gpu_runtime_overhead_gb` allowance for Ollama's CUDA
+   vision-projector compute reserve; custom tags get it when `/api/show`
+   reports a vision projector or `vision` capability. All figures are estimates,
+   not measurements.
 2. Every tier gets one of three outcomes:
    - `recommended` — fits with at least `recommended_headroom_gb` left over and
      enough CPU threads;
@@ -286,13 +294,18 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
 - Each request sends: system message + the conversation so far. `num_ctx` is sent every time.
 - System message (never dropped): rules, the PC's OS and shell, and the PC summary.
 - The history is a list of turns. A turn = a user message + any tool requests and results + the answer.
-  Over budget: the oldest whole turn is dropped, repeatedly; the chat prints a notice.
-- The user's problem is the first user message. When its turn is dropped, or after `/reset`, the
-  problem is added to the system message so it is never lost.
-- Budget for the conversation = 75% of `num_ctx` minus the system message (with room reserved for
-  the problem note); the rest is room for the answer.
+- Over budget: first, older verbose tool results are compacted to their structured summary, status
+  and warnings/errors, and long older answers are shortened. Earlier verbose results inside the
+  current question are compacted too, while the freshest tool result stays complete. If compaction
+  is still not enough, the oldest whole turn is dropped, repeatedly, and the chat prints a notice.
+- A bounded summary of dropped turns is kept in the system message. The user's problem is the first
+  user message; when its turn is dropped, or after `/reset`, the problem is added to the system
+  message so it is never lost.
+- Budget for the conversation = 75% of `num_ctx` minus the system message and reserved space for the
+  problem note and dropped-turn summary; the rest is room for the answer.
 - A single message too big to ever fit is refused. If one question plus its tool results cannot
-  fit even alone, the question is dropped with a message ("ask a narrower question, or /reset").
+  fit even after compaction, the question is dropped with a message ("ask a narrower question, or
+  /reset").
 - `/info` shows the context size Ollama is really running with (from `/api/ps`) and the tools on.
 
 ## 9. Real measurements
@@ -328,6 +341,28 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
   while `ollama list` still showed it on disk.
 - An approved change, the 2B/0.8B tiers, Windows, macOS, AMD/Intel GPUs and Python
   3.13/3.14/3.15 were **not** run.
+
+### Post-Phase-3 real OOM investigation, 2026-12-16
+
+- A real default run (`python3 -m pcaid "my laptop has been very slow since
+  yesterday"`, Ollama 0.32.14, 4 x 11 GB GTX 1080 Ti, ~10.9 GB free on the
+  selected card) chose `qwen3.5:9b`, completed `check_recent_errors`,
+  `check_memory_and_programs`, `check_startup_programs` and
+  `check_cpu_performance`, then aborted mid-answer with
+  `CUDA error: out of memory` at 3,635 tokens (inside the 8,192-token context).
+- Ollama's log showed the model's normal buffers plus a 4,657.81 MiB CUDA
+  compute reserve for the 1472 x 1472 multimodal-projector warmup. pcaid's old
+  estimate was ~8.8 GB, below the effective GPU footprint on the 11 GB card.
+- `/api/show` reports `projector_info`/`vision` for `qwen3.5:9b`; the Ollama
+  registry manifests for all four Qwen3.5 tiers include a projector layer.
+  `models.json` and `spec_from_ollama` now add a conservative 2.5 GB GPU-only
+  vision allowance because the existing weight/runtime estimates already
+  overstate the loaded model by roughly 2 GB.
+- With the corrected estimate the real profile's `auto` choice is `qwen3.5:4b`
+  (GPU about 7.8 GB of 10.9 GB available); 9B's GPU estimate (~11.25 GB) does
+  not fit. `--heavy` can still choose 9B via its CPU fallback on a 47 GB RAM
+  machine; a real post-fix run was not performed and no host Ollama
+  configuration was changed.
 
 ### Phase 1 automated validation, 2026-12-04
 
@@ -394,6 +429,30 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
   digest pulls, real GGUF `ollama create`/backup/restore, Arch `makepkg`,
   installer install/uninstall on disposable VMs, real desktop interaction and
   Python 3.13/3.14/3.15. See `docs/PHASE3_VALIDATION.md`.
+
+### Post-Phase-3 context, desktop and OOM fixes, 2026-12-16
+
+- Linux workspace, Python 3.12.3, PySide6 6.12.1, cryptography 51.0.1:
+  full suite **425 tests pass**, 1 skipped (the missing-PySide6 fallback test);
+  the system interpreter without PySide6 passes 425 tests with 18 skipped
+  (11 desktop + 7 thinking-regression GUI tests; cryptography was present).
+  Twelve tests were added across the two 2026-12-16 updates: four for context
+  compaction/summaries, one for theme stylesheet coverage, and seven for GPU
+  vision preflight/OOM classification, logging, rollback and desktop recovery.
+- Context: older verbose tool results and long older answers are compacted
+  before whole turns are dropped; earlier verbose tool results inside the
+  current question are compacted too while the freshest result stays intact;
+  dropped turns leave a bounded summary in the system prompt. Verified with the
+  fake Ollama server and unit tests; no real Ollama timing run was performed.
+- Desktop: `apply_theme` now renders one shared QSS for system/light/dark
+  palettes with hero/card/status-banner hierarchy and explicit text labels plus
+  colour for check states. Offscreen theme-application tests pass; a real
+  interactive X11/Wayland desktop was not exercised.
+- OOM/vision: the selector adds a GPU-only vision-projector allowance, detects
+  vision tags through `/api/show`, and no longer recommends or auto-selects 9B
+  on the 11 GB profile. CLI/GUI distinguish OOM from GPU faults, print
+  actionable recovery advice, log `chat_error`, roll back the failed turn and
+  keep the session usable. A real post-fix run was not performed.
 
 ## 10. Open questions and known limitations
 
@@ -552,6 +611,43 @@ assistant message with `tool_calls`, then `role: tool` messages with `tool_name`
 
 ## 12. Log (newest first)
 
+- **2026-12-16 (CUDA OOM preflight and recovery)**: Investigated a real
+  multi-tool `qwen3.5:9b` run that failed mid-answer with `CUDA error: out of
+  memory` on an 11 GB GTX 1080 Ti. Ollama 0.32.14 reserved a 4,657.81 MiB CUDA
+  compute buffer for the multimodal projector warmup on top of the model; the
+  old estimate (~8.8 GB) was too optimistic. `models.json` now carries a
+  GPU-only `gpu_runtime_overhead_gb` (2.5 GB) for all four Qwen3.5 vision
+  tiers, `spec_from_ollama` applies it to custom vision tags detected through
+  `projector_info`/`capabilities`, and `estimate_memory` adds it only in GPU
+  mode. On the real 11 GB profile `auto` now selects 4B instead of 9B.
+  `ollama_client.py` classifies OOM separately from GPU faults and provides
+  recovery guidance; CLI and GUI print that guidance, log `chat_error`, roll
+  back the failed turn via the existing session snapshot and keep earlier
+  answers. `pcaid.selector` also accepts `--explain` as an alias for `--table`.
+  Added/updated tests for the 11 GB profile, CPU-mode overhead exclusion,
+  custom vision-tag overhead, OOM classification/hints, failed-load/mid-turn
+  logging, failed-turn rollback and GUI session recovery. Full suite: **425
+  tests pass** (1 skipped with extras; 18 skipped without PySide6 with
+  cryptography present). Host Ollama config was not changed; no real post-fix
+  model run was performed.
+- **2026-12-16 (Context exhaustion and desktop polish)**: Fixed long sessions
+  filling the model context in both CLI and GUI. `session.py` now compacts
+  verbose older tool results to their summary/status/warnings and shortens long
+  older answers when the budget is tight, including earlier tool results inside
+  the current question while keeping the freshest result complete. If whole
+  turns must still be dropped, a bounded summary of dropped turns is kept in the
+  system prompt alongside the original-problem note. The history budget reserves
+  room for that summary so it remains stable during a conversation, and
+  failed/cancelled turns restore the summary state with the history snapshot.
+  `gui.py` gained one shared Fusion stylesheet for system/light/dark themes,
+  consistent card/hero/status-banner hierarchy, left-aligned category buttons,
+  clearer table/header spacing and bold text status labels with accessible
+  colours. README gained explicit terminal and desktop run commands, including
+  source-checkout forms. Tests added for tool-result compaction, dropped-turn
+  summaries, in-turn compaction and all-theme stylesheets. Full suite: **418
+  tests pass** (1 skipped with extras; 17 skipped without PySide6 with
+  cryptography present). Validated on Linux with Python 3.12.3; no real
+  interactive desktop or real-Ollama timing run was performed.
 - **2026-12-08 (GUI thinking-output fix)**: Fixed the desktop diagnosis panel
   showing raw thinking-channel chunks as `[thinking] ...` words. `gui.py` now
   keeps stream channels separate: thinking only updates a neutral

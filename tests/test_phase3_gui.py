@@ -44,6 +44,16 @@ class DesktopTests(unittest.TestCase):
             window.close()
             self.app.processEvents()
 
+    def test_theme_stylesheets_cover_all_pages_for_every_theme(self):
+        from pcaid.gui import apply_theme
+        for theme in ("system", "light", "dark"):
+            apply_theme(self.app, theme)
+            sheet = self.app.styleSheet()
+            for selector in ("QFrame#hero", "QFrame#card", "QLabel#statusBanner",
+                             "QPushButton#primary", "QPushButton#danger",
+                             "QListWidget#nav", "QTableWidget"):
+                self.assertIn(selector, sheet)
+
     def test_report_panel_renders_both_views_without_diagnostics(self):
         from pcaid.gui import ReportPanel
         panel = ReportPanel()
@@ -133,6 +143,47 @@ class DesktopTests(unittest.TestCase):
         self.assertIsNone(first)
         self.assertTrue(worker._queue.empty())
 
+    def test_diagnosis_worker_keeps_session_after_out_of_memory(self):
+        from pcaid.gui import DiagnosisWorker
+        from pcaid.ollama_client import ChatChunk, OllamaError
+
+        class FailingSession:
+            model = "qwen3.5:9b"
+
+            def ask(self, text):
+                def stream():
+                    yield ChatChunk("content", "Partial answer")
+                    raise OllamaError("CUDA error\nCUDA error: out of memory")
+                return stream()
+
+        class RecordingLog:
+            def __init__(self):
+                self.events = []
+
+            def event(self, kind, **fields):
+                self.events.append((kind, fields))
+
+        worker = DiagnosisWorker({"issue": "slow"})
+        worker.session = FailingSession()
+        log = RecordingLog()
+        worker.log = log
+        notices = []
+        turns = []
+        failures = []
+        worker.notice.connect(notices.append)
+        worker.turn_finished.connect(lambda: turns.append(True))
+        worker.failed.connect(lambda message, detail: failures.append(message))
+        worker._run_turn("slow")
+        self.app.processEvents()
+        self.assertEqual(failures, [])
+        self.assertEqual(turns, [True])
+        rendered = "\n".join(notices)
+        self.assertIn("CUDA error: out of memory", rendered)
+        self.assertIn("ran out of memory", rendered)
+        self.assertIn("Try a smaller model", rendered)
+        self.assertNotIn("GPU or driver fault", rendered)
+        self.assertTrue(any(kind == "chat_error" for kind, _ in log.events))
+
     def test_ask_and_approval_dialogs_default_to_safe_answers(self):
         from pcaid.gui import ApprovalDialog, AskDialog
         ask = AskDialog("Which program?", ["Browser", "Mail"])
@@ -169,6 +220,15 @@ class GuiCommandLineTests(unittest.TestCase):
         with redirect_stdout(buffer):
             self.assertEqual(gui.main(["--version"]), 0)
         self.assertIn("pcaid-gui 0.6.0", buffer.getvalue())
+
+    def test_out_of_memory_errors_include_recovery_advice(self):
+        message = gui._friendly_error(Exception("CUDA error: out of memory"))
+        self.assertIn("CUDA error: out of memory", message)
+        self.assertIn("ran out of memory", message)
+        self.assertIn("Try a smaller model", message)
+        # A very long error must not push the recovery advice out of the box.
+        long_message = gui._friendly_error(Exception("CUDA error: out of memory\n" + "x" * 3000))
+        self.assertIn("Try a smaller model", long_message)
 
 
 if __name__ == "__main__":

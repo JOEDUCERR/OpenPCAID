@@ -105,6 +105,19 @@ Detailed evidence and commands are in
 | G4 | Shell syntax checks | **PASS** | Debian and macOS scripts pass `sh -n`; APT repo script passes `bash -n` |
 | G5 | Whitespace/diff check | **PASS** | `git diff --check` clean |
 
+## Post-Phase-3 update (2026-12-16)
+
+| Item | Status | Evidence |
+| --- | --- | --- |
+| Context exhaustion fixed in CLI and GUI | **PASS (automated)** | Shared `session.py` compacts older tool summaries/answers and earlier in-turn tool results before dropping turns; bounded dropped-turn summary; 4 new tests in `tests/test_session.py` |
+| Desktop visual polish with consistent themes | **PASS (offscreen)** | Shared Fusion QSS for system/light/dark palettes, card/hero/status-banner hierarchy, text+colour check statuses; theme stylesheet test in `tests/test_phase3_gui.py`; real window manager **NOT TESTED** |
+| README user run commands updated | **PASS** | Terminal, desktop, source-checkout and Windows forms documented under `Run it` |
+| GPU vision-projector preflight and OOM recovery | **PASS (automated)** | 11 GB profile now auto-selects 4B instead of 9B; custom vision tags include GPU overhead; CLI/GUI OOM messages give recovery advice, log `chat_error`, roll back the failed turn and keep earlier answers. See `PROJECT.md` section 9 for the real 2026-12-16 OOM evidence |
+| Current automated suite | **PASS** | Linux Python 3.12.3: 425 tests pass, 1 skipped with extras; system interpreter without PySide6 (cryptography present) 425 pass, 18 skipped |
+| Real interactive desktop / real-Ollama post-fix run | **NOT TESTED** | Fixes verified with fake Ollama, unit tests and the recorded real failure profile; no real post-fix model run or host Ollama config change |
+
+The historical Phase 3 rows above still record the 2026-12-08 run (405 tests).
+
 ## Overall conclusion
 
 The four Phase 3 features are implemented, integrated through the existing

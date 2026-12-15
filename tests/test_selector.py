@@ -116,9 +116,35 @@ class AutoSelectionTests(unittest.TestCase):
                             for r in result.reasons))
 
     def test_gpu_lets_a_bigger_model_run_than_ram_alone(self):
+        # 4B is a vision model: the GPU estimate includes the CUDA projector
+        # reserve, so 9 GB is needed where the old estimate fit in 6 GB.
         result = choose(make_profile(free_ram=3.0, total_ram=8.0, threads=4,
-                                     gpus=[gpu("NVIDIA", 6.0)]))
+                                     gpus=[gpu("NVIDIA", 9.0)]))
         self.assertEqual(result.model.id, "medium")
+
+    def test_11gb_gpu_does_not_choose_the_9b_vision_model_that_oomed(self):
+        # Real profile of the 2026-12-16 failed run: 4 x GTX 1080 Ti, 11 GB
+        # cards, one showing 10.9 GB free. Ollama's qwen3.5:9b CUDA vision
+        # reserve caused a runtime out-of-memory abort mid-diagnosis.
+        profile = make_profile(free_ram=44.2, total_ram=47.0, threads=4,
+                               gpus=[gpu("NVIDIA", 11.0, free_gb=10.9)])
+        result = choose(profile)
+        self.assertEqual(result.model.id, "medium")
+        large = find_model(MODELS, "qwen3.5:9b")
+        low_cpu = make_profile(free_ram=1.0, total_ram=47.0, threads=4,
+                               gpus=[gpu("NVIDIA", 11.0, free_gb=10.9)])
+        estimate = estimate_memory(large, read_capacity(low_cpu), 8192, SETTINGS)
+        self.assertEqual(estimate.mode, "gpu")
+        self.assertGreater(estimate.runtime_overhead_gb, large.runtime_overhead_gb)
+        self.assertFalse(estimate.fits)
+
+    def test_gpu_vision_overhead_is_not_added_for_cpu_runs(self):
+        large = find_model(MODELS, "qwen3.5:9b")
+        cpu = make_profile(free_ram=32.0, total_ram=64.0, threads=16)
+        estimate = estimate_memory(large, read_capacity(cpu), 8192, SETTINGS)
+        self.assertEqual(estimate.mode, "cpu")
+        self.assertAlmostEqual(estimate.runtime_overhead_gb,
+                               large.runtime_overhead_gb, places=6)
 
     def test_apple_silicon_uses_unified_memory(self):
         result = choose(make_profile(free_ram=10.0, total_ram=16.0, threads=8,
@@ -274,6 +300,21 @@ class CustomTagTests(unittest.TestCase):
         self.assertAlmostEqual(spec.weights_gb, 4.75, places=2)
         self.assertEqual(spec.max_context_tokens, 40960)
         self.assertEqual(spec.kv_bytes_per_token, 2 * 36 * 8 * 128 * 2)
+        self.assertEqual(spec.gpu_runtime_overhead_gb, 0.0)
+
+    def test_vision_tag_gets_the_cuda_projector_overhead(self):
+        details = {"size": 6 * 1024 ** 3,
+                   "details": {"family": "qwen35", "context_length": 262144}}
+        show = {"model_info": {
+                    "qwen35.block_count": 32,
+                    "qwen35.attention.head_count_kv": 4,
+                    "qwen35.attention.key_length": 256,
+                    "qwen35.context_length": 262144,
+                },
+                "projector_info": {"clip.has_vision_encoder": True}}
+        spec = spec_from_ollama("qwen3.5:9b", details, show)
+        self.assertIsNotNone(spec)
+        self.assertGreater(spec.gpu_runtime_overhead_gb, 0.0)
 
     def test_a_tag_without_a_known_size_is_not_guessed(self):
         self.assertIsNone(spec_from_ollama("mystery", {}))

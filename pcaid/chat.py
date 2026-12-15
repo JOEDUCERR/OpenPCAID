@@ -31,7 +31,8 @@ from typing import Optional
 
 from .logbook import LogBook
 from .modes import EMPLOYEE, TECHNICIAN, resolve_mode
-from .ollama_client import DEFAULT_URL, ChatChunk, OllamaClient, OllamaError
+from .ollama_client import (DEFAULT_URL, ChatChunk, OllamaClient, OllamaError,
+                            is_out_of_memory, out_of_memory_hint)
 from .profiler import collect_profile, summarize
 from .prompts import build_system_prompt
 from .reports import latest_report, load_report, save_report
@@ -154,6 +155,8 @@ def _gpu_fault_hint(message: str) -> str:
     hint keeps the raw Ollama error useful without implying pcaid caused it.
     """
     lowered = (message or "").lower()
+    if is_out_of_memory(lowered):
+        return ""  # memory shortage, not a faulted card
     if not any(word in lowered for word in _GPU_FAULT_WORDS):
         return ""
     return ("This looks like a GPU or driver fault, not a pcaid problem.\n"
@@ -445,7 +448,8 @@ def _format_stats(stats: SessionStats, session: Session) -> str:
 
 
 def _print_answer(session: Session, text: str, console: Console,
-                  show_stats: bool, show_tool_output: bool) -> None:
+                  show_stats: bool, show_tool_output: bool,
+                  logbook: Optional[LogBook] = None) -> None:
     try:
         stream = session.ask(text)
     except MessageTooLong as exc:
@@ -500,6 +504,11 @@ def _print_answer(session: Session, text: str, console: Console,
         return
     except OllamaError as exc:
         print("\n" + console.red(f"[error: {exc}]"))
+        hint = out_of_memory_hint(str(exc)) or _gpu_fault_hint(str(exc))
+        if hint:
+            console.print(console.yellow(hint))
+        if logbook is not None:
+            logbook.event("chat_error", model=session.model, error=str(exc))
         return
     finally:
         stream.close()  # also removes the unanswered question if we stopped early
@@ -632,7 +641,8 @@ def _chat_loop(session: Session, client: OllamaClient, toolbox, console: Console
                 return
             continue
         logbook.event("question", characters=len(text))
-        _print_answer(session, text, console, show_stats, show_tool_output)
+        _print_answer(session, text, console, show_stats, show_tool_output,
+                      logbook=logbook)
         if authorization is not None and profile is not None:
             report = _build_session_report(session, authorization, profile, tag)
             if not announced:
@@ -744,7 +754,7 @@ def main(argv: Optional[list] = None) -> int:
             )
         except OllamaError as exc:
             console.print(console.red(f"\nError: {exc}"))
-            hint = _gpu_fault_hint(str(exc))
+            hint = out_of_memory_hint(str(exc)) or _gpu_fault_hint(str(exc))
             if hint:
                 console.print(console.yellow(hint))
             console.print(_ladder())
@@ -822,9 +832,10 @@ def main(argv: Optional[list] = None) -> int:
             client.preload(tag, args.ctx)
         except OllamaError as exc:
             console.print(console.red(f"Error: could not load the model: {exc}"))
-            hint = _gpu_fault_hint(str(exc))
+            hint = out_of_memory_hint(str(exc)) or _gpu_fault_hint(str(exc))
             if hint:
                 console.print(console.yellow(hint))
+            logbook.event("model_unavailable", tag=tag, error=str(exc))
             return 1
         console.print(f"Model ready ({time.monotonic() - started:.0f}s).")
         if toolbox is None:
@@ -850,7 +861,8 @@ def main(argv: Optional[list] = None) -> int:
                       mode=authorization.mode)
 
         print("\n" + console.bold("you> ") + issue)
-        _print_answer(session, issue, console, not args.no_stats, args.show_tool_output)
+        _print_answer(session, issue, console, not args.no_stats,
+                      args.show_tool_output, logbook=logbook)
         _build_session_report(session, authorization, profile, tag)
         console.print(console.dim(
             "Diagnostic report ready: /report to view, /report technician for detail, "

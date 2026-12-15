@@ -5,14 +5,17 @@ history, context trimming and the tool loop.
 Run from the project root:
     python -m unittest discover -s tests -v
 """
+import json
 import unittest
 
 from pcaid.checks import ask_user
 from pcaid.ollama_client import ChatStats, OllamaClient, OllamaError
 from pcaid.permissions import PermissionManager, READ
 from pcaid.prompts import build_system_prompt, with_original_problem
-from pcaid.session import (MessageTooLong, Notice, Session, SessionStats,
-                           ToolDone, ToolStart, estimate_tokens, trim_turns)
+from pcaid.session import (ANSWER_SHORTENED_MARKER, DROPPED_SUMMARY_HEADER,
+                           MessageTooLong, Notice, Session, SessionStats,
+                           TOOL_SHORTENED_MARKER, ToolDone, ToolStart,
+                           compact_tool_content, estimate_tokens, trim_turns)
 from pcaid.toolbox import Tool, ToolContext, Toolbox
 from fake_ollama import FakeOllama
 
@@ -203,6 +206,75 @@ class SessionTests(unittest.TestCase):
         session.reset()
         self.assertEqual(session.history_budget, before)
 
+    def test_old_tool_outputs_and_answers_are_compacted_before_dropping(self):
+        fake = FakeOllama().start()
+        self.addCleanup(fake.stop)
+        session = Session(OllamaClient(fake.url), MODEL, "BASE", "PC is slow",
+                          num_ctx=1400)
+        huge_result = json.dumps({
+            "status": "success",
+            "data": {
+                "summary": "Disk 94% full",
+                "filesystems": [{"path": "/var/log/" + "x" * 2400}],
+            },
+        })
+        session.history = [
+            {"role": "user", "content": "why is the disk full?"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"function": {"name": "check_disk_space", "arguments": {}}}]},
+            {"role": "tool", "tool_name": "check_disk_space",
+             "content": huge_result},
+            {"role": "assistant", "content": "A" * 1800},
+            {"role": "user", "content": "what should I check next?"},
+        ]
+        session._fit()
+        self.assertEqual(session.dropped_messages, 0)
+        self.assertEqual(session._summaries, [])
+        self.assertEqual(session.history[0]["content"], "why is the disk full?")
+        self.assertEqual(session.history[-1]["content"], "what should I check next?")
+        tool_message = session.history[2]
+        self.assertIn("Disk 94% full", tool_message["content"])
+        self.assertIn("status: success", tool_message["content"])
+        self.assertLess(len(tool_message["content"]), 300)
+        self.assertTrue(session.history[3]["content"].endswith(
+            ANSWER_SHORTENED_MARKER))
+        self.assertLess(session.estimated_tokens(),
+                        int(1400 * 0.75))
+
+    def test_dropped_turns_leave_a_bounded_summary_in_the_system_prompt(self):
+        fake, session = self.start(num_ctx=1500)
+        for number in range(10):
+            list(session.ask(f"question {number} " + "detail " * 60))
+        self.assertGreater(session.dropped_messages, 0)
+        prompt = fake.chat_requests()[-1]["messages"][0]["content"]
+        self.assertIn(DROPPED_SUMMARY_HEADER, prompt)
+        self.assertIn("User: question", prompt)
+        self.assertLessEqual(len(session._summaries), 10)
+        self.assertLessEqual(
+            sum(len(item) + 3 for item in session._summaries),
+            session._summary_char_limit())
+        self.assertLessEqual(session.estimated_tokens(),
+                             int(1500 * 0.75))
+
+    def test_structured_tool_summary_preserves_status_and_warnings(self):
+        payload = json.dumps({
+            "status": "unavailable",
+            "warnings": ["First warning", "Second warning", "Third warning"],
+            "errors": ["Tool missing"],
+            "data": {"summary": "Printer status could not be read",
+                     "raw": "x" * 4000},
+        })
+        compacted = compact_tool_content(payload)
+        self.assertIn("Printer status could not be read", compacted)
+        self.assertIn("status: unavailable", compacted)
+        self.assertIn("First warning", compacted)
+        self.assertIn("+1 more", compacted)
+        self.assertIn("Tool missing", compacted)
+        self.assertLess(len(compacted), 700)
+        plain = compact_tool_content("y" * 2000)
+        self.assertTrue(plain.endswith(TOOL_SHORTENED_MARKER))
+        self.assertEqual(len(plain), 700)
+
 
 class ToolLoopTests(unittest.TestCase):
     def test_tool_is_offered_run_and_the_result_sent_back(self):
@@ -297,6 +369,47 @@ class ToolLoopTests(unittest.TestCase):
         events = list(session.ask("disk?"))
         self.assertTrue(any(isinstance(e, Notice) and "too big" in e.text for e in events))
         self.assertEqual(session.history, [])
+
+    def test_verbose_checks_in_one_turn_are_compacted_instead_of_dropping_it(self):
+        fake = FakeOllama(script=[
+            {"tool_calls": [{"name": "check_disk_space", "arguments": {}}]},
+            {"tool_calls": [{"name": "check_disk_space", "arguments": {}}]},
+            {"tool_calls": [{"name": "check_disk_space", "arguments": {}}]},
+            {"content": "The disk is nearly full."},
+        ]).start()
+        self.addCleanup(fake.stop)
+
+        def verbose(args, ctx):
+            return json.dumps({
+                "status": "success",
+                "data": {
+                    "summary": "Disk 91% full",
+                    "details": [{"path": "/var/log/" + "x" * 1200}],
+                },
+            })
+
+        box = disk_toolbox(handler=verbose)
+        session = Session(OllamaClient(fake.url), MODEL, "BASE", "disk?",
+                          num_ctx=1500, toolbox=box)
+        events = list(session.ask("disk?"))
+        self.assertFalse(any(isinstance(e, Notice) for e in events))
+        self.assertEqual(session.history[-1]["content"], "The disk is nearly full.")
+        tools = [m for m in session.history if m.get("role") == "tool"]
+        self.assertEqual(len(tools), 3)
+        self.assertIn("Disk 91% full", tools[0]["content"])
+        self.assertLess(len(tools[0]["content"]), 300)
+        self.assertLess(len(tools[1]["content"]), 300)
+        # The freshest measurement stays complete for the model's next round.
+        self.assertGreater(len(tools[2]["content"]), 1000)
+        self.assertIn("/var/log/", tools[2]["content"])
+        last_request = fake.chat_requests()[-1]["messages"]
+        self.assertEqual(last_request[-1]["role"], "tool")
+        self.assertEqual(last_request[-1]["content"], tools[2]["content"])
+        earlier_tools = [m for m in last_request if m.get("role") == "tool"][:-1]
+        self.assertEqual(len(earlier_tools), 2)
+        for message in earlier_tools:
+            self.assertIn("Disk 91% full", message["content"])
+            self.assertNotIn("/var/log/", message["content"])
 
     def test_ask_user_reaches_the_model_as_a_tool_result(self):
         seen = []

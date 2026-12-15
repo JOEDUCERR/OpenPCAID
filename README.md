@@ -20,16 +20,25 @@ small connection/DNS tests in the `check_network` tool; no data is sent. Managed
 model distribution only contacts the approved Ollama registry or an
 administrator-provided HTTPS artifact.
 
-> Status: Phase 3 complete (2026-12-08). Automated tests pass on Arch Linux
-> with Python 3.14.10. The suite grew from 343 to **405 tests** (62 new Phase 3
-> tests). Real Linux validation covered the frozen CLI/GUI/model-admin bundles,
-> a Debian `.deb` assembly and content inspection with `dpkg-deb`, an Arch
-> `makepkg` build, an offscreen desktop smoke test, the Ed25519 catalog
-> keygen/build/sign/verify round trip, tamper rejection and administrator report
-> retention policies. Real Windows 11, macOS, production code
-> signing/notarization, real desktop interaction, real managed-model downloads
-> and a system-wide install/uninstall cycle are **not tested** and are listed
-> with exact commands in
+> Status: Phase 3 complete (2026-12-08), with post-Phase-3 fixes for context
+> exhaustion, desktop polish, GPU vision-projector preflight and
+> out-of-memory recovery. Phase 3 validation ran on Arch Linux with Python
+> 3.14.10; the suite grew from 343 to 405 tests in Phase 3 and now has **425
+> tests** (8 thinking-output, 5 context/theme and 7 vision/OOM regression tests
+> added afterwards). Latest workspace run on Linux with Python 3.12.3: 425
+> tests pass with optional extras installed (1 skipped) and without PySide6
+> (18 skipped: 11 desktop + 7 thinking GUI tests; cryptography was present).
+> The selector now adds a conservative GPU multimodal-projector allowance for
+> Qwen3.5 vision tiers, so the 9B model is not auto-selected on an ~11 GB card
+> where Ollama aborted with `CUDA error: out of memory`; mid-answer OOM errors
+> now explain recovery and keep earlier turns. Real Linux validation covered
+> the frozen CLI/GUI/model-admin bundles, a Debian `.deb` assembly and content
+> inspection with `dpkg-deb`, an Arch `makepkg` build, an offscreen desktop
+> smoke test, the Ed25519 catalog keygen/build/sign/verify round trip, tamper
+> rejection and administrator report retention policies. Real Windows 11,
+> macOS, production code signing/notarization, real desktop interaction, real
+> managed-model downloads and a system-wide install/uninstall cycle are **not
+> tested** and are listed with exact commands in
 > [docs/PHASE3_VALIDATION.md](docs/PHASE3_VALIDATION.md). See
 > [Status and limitations](#status-and-limitations).
 >
@@ -138,16 +147,42 @@ program does **not** install or start Ollama for you.
 
 ## Run it
 
-```sh
-pcaid "my laptop has been very slow since yesterday"
-```
-
-or launch the desktop app:
+### Terminal interface
 
 ```sh
-pcaid-gui          # installed desktop entry / console script
-pcaid --gui        # equivalent shortcut from the terminal command
+pcaid "my laptop has been very slow since yesterday"   # installed launcher / pip entry point
+pcaid --help
 ```
+
+If you have not installed pcaid, run it from the project folder instead:
+
+```sh
+python3 -m pcaid "my laptop has been very slow since yesterday"  # Linux / macOS
+py -3 -m pcaid "my laptop has been very slow since yesterday"     # Windows PowerShell/cmd
+```
+
+The Windows source installer creates `%LOCALAPPDATA%\pcaid\pcaid.cmd`; if that
+folder is not on `PATH`, run `python -m pcaid` from the project folder. The
+Linux/macOS installer creates `~/.local/bin/pcaid`.
+
+### Desktop application
+
+The desktop interface needs the optional PySide6 package. Install it once from
+the project folder (or add `[gui]` to a pip install), then start the app:
+
+```sh
+python -m pip install ".[gui]"
+pcaid-gui                                             # installed console script
+pcaid --gui                                           # same from the terminal command
+python3 -m pcaid.gui                                  # from the project folder
+python3 -m pcaid --gui                                # from the project folder
+```
+
+On Windows from the project folder, use `py -3 -m pcaid.gui` or
+`py -3 -m pcaid --gui`. If you installed with the source installer (which does
+not use pip), install PySide6 into the same Python interpreter and run
+`pcaid --gui`. If PySide6 is missing, pcaid prints the install hint and exits
+without crashing; the terminal interface continues to work without it.
 
 The first run:
 
@@ -244,6 +279,11 @@ after explicit consent. `--list`, `--out PATH`, `--mode`, `--report-dir`,
 - **Settings** stores non-privileged preferences such as theme, preferred mode,
   model preference and report retention, and displays an administrator
   history-policy state.
+
+The interface uses a restrained Fusion theme with consistent spacing, clearer
+typography and card/banner hierarchy across the system, light and dark
+themes. Tool progress uses bold text status (`RUNNING`, `COMPLETE`, `FAILED`,
+`DECLINED`) as well as colour, so state is never conveyed by colour alone.
 
 Questions use an explicit dialog; closing it leaves the question unanswered.
 Changes show an exact preview with **Reject** as the default. Closing the
@@ -486,16 +526,27 @@ profile the PC  ->  pick a model  ->  ensure it is downloaded  ->  load it
                      ^                                      |
                      +----------- tool result <-------------+
                                                                      |
-  answer -> stream to terminal -> keep whole turn -> trim oldest turn
+  answer -> stream to terminal -> keep whole turn -> compact old results/answers -> drop oldest if needed
                                                                      |
   exit -> leave the cached model on disk -> optionally unload -> unregister session
 ```
 
 - **Context:** `num_ctx` is always sent explicitly (default 8192). The
-  conversation gets 75% of it, minus the system prompt; the rest is room for the
-  answer. Oldest whole turns are dropped first. If the first turn (the original
-  problem) is dropped, the problem is added to the system prompt so it is never
-  lost.
+  conversation gets 75% of it, minus the system prompt and a small reserved
+  summary; the rest is room for the answer. When the budget is tight, verbose
+  older check results are compacted to their short summary/status/warnings and
+  long older answers are shortened before any turn is dropped. The freshest
+  check result in the active turn stays complete so the model reasons over the
+  current measurement; earlier check results in that same turn can be compacted.
+  Oldest whole turns are dropped only if compaction is not enough, and a short
+  bounded summary of dropped turns is kept in the system prompt. If the first
+  turn (the original problem) is dropped, the problem is added to the system
+  prompt so it is never lost.
+- **Out-of-memory recovery:** if Ollama reports a memory shortage while loading
+  or answering (including `CUDA error: out of memory`), pcaid prints the real
+  error with actionable advice instead of mislabelling it as a GPU fault. A
+  failed answer is rolled back so the unfinished question is not kept in
+  history; earlier answers stay usable in the terminal and desktop session.
 - **Caching and sharing:** models are cached on disk and never deleted by
   pcaid, because Ollama's model store is shared with the user, the Ollama app
   and any other client. `~/.pcaid/state/sessions.json` records live pcaid
@@ -528,18 +579,23 @@ python -m unittest discover -s tests -v
 
 The suite uses a fake Ollama server, canned command output, and temporary
 folders. It does not need Ollama, a model, internet, or a display. It currently
-has **405 tests** and runs in about three seconds. The optional GUI and signed-
-catalog tests are skipped automatically when PySide6 or cryptography is not
-installed; with the `gui,crypto` extras they run under Qt's offscreen platform.
+has **425 tests** and runs in about four seconds. GUI tests are skipped when
+PySide6 is not installed, and signed-catalog tests are skipped when
+cryptography is not installed; with the `gui,crypto` extras they run under Qt's
+offscreen platform (set `QT_QPA_PLATFORM=offscreen` on headless systems).
 
 What is covered:
 
 - profiler summary wording, parsers, cgroup limits and NVIDIA free VRAM,
-- selector rules, memory estimates, context sizes and the three outcomes,
+- selector rules, memory estimates, context sizes, the three outcomes and the
+  conservative GPU vision-projector allowance (including the real ~11 GB case
+  that previously chose 9B),
 - Ollama client: streaming, thinking, tool calls, pull, unload, version
-  compatibility, `tool_name` contract, privacy guards,
-- session: history, whole-turn trimming, original-problem note, tool loop,
-  tool limit, invalid arguments, oversized tool results, `ask_user`,
+  compatibility, `tool_name` contract, privacy guards and OOM classification,
+- session: history, whole-turn trimming after compaction, original-problem note, structured
+  tool-result compaction, older-answer shortening, bounded dropped-turn
+  summaries, in-turn tool-result compaction, tool loop, tool limit, invalid
+  arguments, oversized tool results, `ask_user`,
 - toolbox: schema validation, structured sanitization, per-tool output cap,
   registry timeouts, evidence capture, verification hook, error containment,
   permission gate,
@@ -565,7 +621,7 @@ What is covered:
   skipping, locked session registry, legacy-marker cleanup,
 - chat end-to-end: setup, caching, checks, menus, change approval and refusal,
   `--no-tools`, read-only default, `--no-changes` precedence, missing Ollama,
-  too-long input,
+  too-long input, out-of-memory guidance, failed-turn rollback and error logging,
 - UI menus and logbook sanitization, private permissions and retention,
 - Phase 3 services: shared CLI/GUI engine against fake Ollama, report build,
   approved/unapproved model selection, managed-policy fail-closed,
@@ -583,7 +639,8 @@ What is covered:
 - desktop: page construction/navigation, employee/technician rendering, history
   open without diagnostics, date filters, administrator retention display,
   install blocking, GGUF byte progress, cooperative cancellation, safe default
-  dialogs, optional dependency fallback,
+  dialogs, optional dependency fallback, thinking-channel hiding, theme
+  styling and out-of-memory session recovery,
 - packaging assets: Python compile checks, shell syntax checks, PyInstaller
   bundles, Debian package assembly and signed-catalog demo (manual/CI).
 
@@ -625,7 +682,9 @@ the transcripts; the checks are a first filter, not a grade.
 **Validated on real hardware (Ubuntu 24.04.4, 2026-12-04):**
 
 - The selector ran against the real PC (4 x NVIDIA GTX 1080 Ti, 47 GB RAM,
-  Python 3.12.3) and chose the 9B tier from the real profile.
+  Python 3.12.3) and chose the 9B tier from the real profile. That historical
+  result predates the 2026-12-16 GPU vision-projector correction; with an
+  11 GB card and ~10.9 GB free the selector now chooses the 4B tier.
 - A real already-cached model (`qwen3:8b`, Ollama 0.32.14) loaded on a GPU,
   answered a plain question, called `check_disk_space` once and reported the
   real free space, and unloaded cleanly with `--unload` while remaining cached
@@ -636,6 +695,15 @@ the transcripts; the checks are a first filter, not a grade.
   a temporary Ollama server with `CUDA_VISIBLE_DEVICES=0` loaded both 8B and 9B
   successfully. This is a hardware/driver fault, not a pcaid defect. See
   `docs/PHASE1_VALIDATION.md` section 2.2.
+- On 2026-12-16, a real multi-tool diagnosis with `qwen3.5:9b` on the same
+  class of 11 GB card ran four checks and then failed mid-answer with
+  `CUDA error: out of memory`. Ollama's CUDA vision projector had reserved an
+  extra ~4.7 GB compute buffer. This was a runtime memory shortage, separate
+  from the 2026-12-04 hardware Xid fault. pcaid now budgets a conservative
+  2.5 GB GPU vision overhead on top of the existing weights/runtime estimate,
+  so 9B is not auto-selected or recommended on that card, and the OOM path
+  explains recovery and preserves earlier turns. A real post-fix model run was
+  not performed in this workspace.
 - Earlier prototype runs exercised the read-only checks and a real tool loop.
   Those historical notes predate the current build and cannot be re-verified
   from this workspace. They also predate the Phase 1 lifecycle change: the
@@ -643,8 +711,9 @@ the transcripts; the checks are a first filter, not a grade.
 
 **Phase 2 validation status:**
 
-- Automated: **343 tests passed at Phase 2 completion**; the current Phase 3
-  suite has **405 tests** on Arch Linux with Python 3.14.10. See
+- Automated: **343 tests passed at Phase 2 completion**; Phase 3 delivered
+  **405 tests**, and the current suite has **425 tests** after thinking-output,
+  context/theme and vision/OOM regressions were added. See
   [docs/PHASE2_VALIDATION.md](docs/PHASE2_VALIDATION.md) for the exact Phase 2
   count, commands and matrix.
 - Real Linux diagnostics: all 13 Phase 2 diagnostic tools ran through the real
@@ -673,12 +742,13 @@ the transcripts; the checks are a first filter, not a grade.
 
 **Phase 3 validation status:**
 
-- Automated: **405 tests pass** on Arch Linux with Python 3.14.10; one test is
-  skipped only in the GUI-enabled run because it exercises the missing-PySide6
-  fallback. A core-only run passes 405 tests with 25 skips: 9 desktop tests
-  (PySide6 absent) and 16 signed-catalog tests (cryptography absent). The
-  Phase 1/2 suite is unchanged apart from the version bump and a shared-engine
-  integration test.
+- Automated: Phase 3 validation ran on Arch Linux with Python 3.14.10 (405
+  tests at that time). The current post-Phase-3 suite has **425 tests**: a full
+  run with optional extras passes with 1 skipped (the missing-PySide6 fallback
+  test), and a run without PySide6 passes with 18 skipped (11 desktop tests and
+  7 thinking-regression GUI tests). Signed-catalog tests skip as well when
+  cryptography is absent. The Phase 1/2 suite is unchanged apart from the
+  version bump and a shared-engine integration test.
 - Frozen applications: PyInstaller 6.22.3 built the CLI (38 MB), GUI (232 MB)
   and model-admin (38 MB) bundles. The CLI/admin bundles exclude Qt; the frozen
   CLI and admin `--help` exit 0; the frozen GUI started and stayed running under
@@ -775,7 +845,11 @@ the transcripts; the checks are a first filter, not a grade.
   needs care before adding more change tools.
 - Model memory estimates and the 6-call limit are conservative first guesses.
   Tune them with the speed numbers printed after each answer and real hardware
-  measurements.
+  measurements. The GPU estimate now includes Ollama's multimodal-projector
+  reserve for Qwen3.5 vision tiers (and for custom tags detected as vision
+  through `/api/show`), based on a 2026-12-16 measurement; different Ollama
+  versions, drivers or image sizes may still vary, and `--heavy` or `--model`
+  can still try a model that does not fit the GPU.
 - With several GPUs, the estimate uses the largest single card, not the sum.
   This is deliberately conservative; Ollama may still split a model across
   cards.
@@ -833,7 +907,7 @@ pcaid/
   logbook.py            readable + JSONL session log, permissions and retention
   privacy.py            sanitize personal data and secrets
   ui.py                 plain terminal menu/confirm helpers
-tests/                  405 tests + fake Ollama
+tests/                  425 tests + fake Ollama
 evals/                  realistic issues + runner
 install/                Phase 1 Linux/macOS and Windows source installers
 ```

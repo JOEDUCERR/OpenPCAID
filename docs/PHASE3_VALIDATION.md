@@ -18,6 +18,13 @@ command needed on the target platform.
 - Host: Arch Linux x86_64, kernel 7.3.7-arch1-1, Python 3.14.10
 - Optional packages: PySide6 6.12.1, cryptography 51.0.1, PyInstaller 6.22.3
 
+> **Post-Phase-3 update (2026-12-16).** Context-exhaustion, desktop-polish and
+> GPU vision/OOM fixes added 12 tests, bringing the current suite to **425
+> tests**: full extras pass with 1 skipped; without PySide6 (cryptography
+> present) 425 pass with 18 skipped (11 desktop + 7 thinking GUI tests). See
+> section 2.1. The Phase 3 tables and logs below remain the historical
+> 2026-12-08 record.
+
 ## 1. Summary
 
 | Area | Result |
@@ -74,6 +81,51 @@ OK (skipped=25)
 The single skip in the full run is `NoQtTests.test_gui_entry_point_explains_the_optional_dependency`,
 which only applies when PySide6 is **not** installed.
 
+### 2.1 Post-Phase-3 context, desktop and OOM fixes (2026-12-16)
+
+Host for this update: Linux workspace, Python 3.12.3, PySide6 6.12.1,
+cryptography 51.0.1.
+
+```text
+# With extras:
+Ran 425 tests in 7.668s
+OK (skipped=1)
+
+# System interpreter without PySide6 (cryptography present):
+Ran 425 tests in 4.321s
+OK (skipped=18)
+```
+
+New tests cover:
+
+- structured older tool-result compaction to summary/status/warnings and
+  truncation of plain verbose output (`tests/test_session.py`),
+- shortening of long older answers before any turn is dropped,
+- bounded dropped-turn summary in the system prompt plus stable history budget,
+- compaction of earlier verbose checks inside the current question while the
+  freshest tool result stays complete,
+- shared theme stylesheet coverage for system/light/dark palettes
+  (`tests/test_phase3_gui.py`),
+- the real 11 GB GPU profile no longer auto-selecting the 9B vision model,
+- GPU vision-projector overhead being excluded from CPU-only estimates,
+- custom vision tags receiving GPU vision overhead from `/api/show`,
+- OOM classification and recovery hints distinct from GPU/driver faults
+  (`tests/test_ollama_client.py`, `tests/test_chat.py`),
+- failed-load and mid-turn OOM logging, failed-turn rollback and continued chat
+  (`tests/test_chat.py`),
+- desktop error advice including OOM guidance and a session staying usable
+  after a mid-answer OOM (`tests/test_phase3_gui.py`).
+
+The 18 skips without PySide6 are 11 desktop tests and 7 thinking-regression GUI
+tests (`tests/test_gui_thinking.py`). Signed-catalog tests would also skip if
+cryptography were absent; it was installed in this workspace. No real
+interactive desktop or real-Ollama post-fix run was performed for this update.
+The 2026-12-16 real OOM investigation is recorded in `PROJECT.md` section 9:
+Ollama 0.32.14 reserved a 4,657.81 MiB CUDA compute buffer for the Qwen3.5 9B
+vision projector on an 11 GB card; the selector now adds a conservative 2.5 GB
+GPU-only allowance for vision models, and CLI/GUI OOM paths give recovery
+advice, log `chat_error` and keep earlier turns.
+
 Phase 3 test files:
 
 | File | Tests | Covers |
@@ -81,7 +133,7 @@ Phase 3 test files:
 | `tests/test_phase3_history.py` | 10 | index build/rebuild, corrupt and future-schema reports preserved, search/filters, retention confirmation, clear confirmation, path containment, owner-only storage, export preview reusing Phase 2 |
 | `tests/test_phase3_models.py` | 16 | owner-only key generation, signed catalog verify, tampering/unknown key, revoked/expired key and rollback, expired catalog, invalid policy fail-closed, exact digest/SHA-256 and safe tag/ID validation, licence/attribution, admin round trip, artifact verification, status/update states, digest mismatch without deletion, unapproved model refusal, platform/resource preflight, artifact hash/size |
 | `tests/test_phase3_services.py` | 12 | shared engine against fake Ollama, report platform identity exclusion, approved/unapproved model selection, no-fitting-model error, managed-policy fail-closed, settings defaults/normalization/owner-only |
-| `tests/test_phase3_gui.py` | 12 | window construction and navigation, employee/technician report rendering, history page refresh/open, date filters, administrator-retention display, install blocking, GGUF byte progress, cooperative cancellation, safe default ask/approval dialogs, `--help`/`--version` without a window, missing-PySide6 fallback |
+| `tests/test_phase3_gui.py` | 16 | window construction and navigation, all-theme stylesheet coverage, employee/technician report rendering, history page refresh/open, date filters, administrator-retention display, install blocking, GGUF byte progress, cooperative cancellation, safe default ask/approval dialogs, `--help`/`--version` without a window, missing-PySide6 fallback, OOM advice and session recovery |
 | `tests/test_phase3_hardening.py` | 12 | path-safe report IDs, atomic owner-only storage, tampered-index containment, absolute/Windows-separator rejection, administrator history policy valid/invalid/disabled/symlink/fail-closed |
 
 The shared service test proves that the GUI and CLI use one diagnostic engine:

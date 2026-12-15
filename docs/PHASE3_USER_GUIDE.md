@@ -32,13 +32,27 @@ python -m pip install "pcaid[gui]"
 pcaid-gui
 ```
 
+From a source checkout, install the optional package once and run it without
+installing pcaid itself:
+
+```sh
+python -m pip install ".[gui]"      # or: python -m pip install PySide6
+python3 -m pcaid.gui                # Linux / macOS
+python3 -m pcaid --gui              # same
+py -3 -m pcaid.gui                  # Windows
+py -3 -m pcaid --gui                # same
+```
+
 The terminal interface works without PySide6:
 
 ```sh
-pcaid "my laptop is slow"
+pcaid "my laptop is slow"                      # installed launcher / pip entry point
+python3 -m pcaid "my laptop is slow"           # source checkout (Linux / macOS)
+py -3 -m pcaid "my laptop is slow"             # source checkout (Windows)
 ```
 
-`pcaid --gui` is an equivalent shortcut. If PySide6 is missing, it prints the
+`pcaid --gui` and `python3 -m pcaid --gui` (or `py -3 -m pcaid --gui` on
+Windows) are equivalent shortcuts. If PySide6 is missing, they print the
 install command instead of crashing.
 
 You also need Ollama 0.6.4 or newer installed and running. pcaid does not
@@ -80,6 +94,35 @@ running any new check.
 
 You can ask follow-up questions in the same session. The model can use the
 same bounded tools, still with the same approval rules.
+
+### Long conversations and memory
+
+The local model has a fixed context window (8,192 tokens by default). In a long
+session pcaid keeps it from filling up quickly:
+
+- Older verbose check results are compacted to their short summary, status and
+  warnings/errors, and long older answers are shortened before any whole turn is
+  dropped. Earlier verbose results in the current question are compacted the
+  same way, while the freshest check result stays complete for the model.
+- If whole turns still need to be dropped, pcaid keeps a short bounded summary
+  of them and preserves your original problem in the system prompt.
+- The terminal status line and `/info` show an estimated context size. `/reset`
+  in the terminal forgets the conversation while keeping the PC facts and your
+  original problem.
+
+If a single very large question still cannot fit, pcaid tells you the question
+was dropped and asks for a narrower question or a reset. Nothing is uploaded.
+
+### When the model runs out of memory
+
+If Ollama reports `out of memory` (including `CUDA error: out of memory`), pcaid
+keeps your earlier answers, discards the unfinished question so it is not sent
+again, and shows recovery advice instead of calling it a GPU fault. The session
+stays usable in the terminal and desktop. Try again with a smaller model
+(`--light` or `--model qwen3.5:4b` in the terminal; choose a lighter model in
+Settings in the desktop), close other programs using the GPU, or check
+`nvidia-smi` for another process using the same card. If the card is busy,
+point Ollama at a free card and restart it. pcaid never deletes cached models.
 
 ### Stopping safely
 
@@ -249,6 +292,11 @@ public issue.
 **Ollama is not available**: start Ollama, then refresh. On Linux, check
 `ollama serve`; on Windows/macOS, start the Ollama app.
 
+**The model ran out of memory**: pcaid shows the real Ollama error and recovery
+advice. Try a smaller/light model, close other GPU users, check `nvidia-smi`,
+and restart Ollama if it is pinned to a busy card. The unfinished question is
+discarded; earlier answers are kept and pcaid does not delete cached models.
+
 **No approved model**: ask IT to preinstall one, or use the Models screen if
 policy allows endpoint installation.
 
@@ -267,13 +315,13 @@ check is taking unreasonably long.
 
 | Task | Command |
 | --- | --- |
-| Diagnose | `pcaid "problem"` |
+| Diagnose | `pcaid "problem"` (or `python3 -m pcaid "problem"` from a checkout) |
 | Read-only | `pcaid --no-changes "problem"` |
 | Allow changes (still approved) | `pcaid --allow-changes "problem"` |
 | Plain advice | `pcaid --no-tools "question"` |
 | Save report | `/report save` inside the chat |
 | Export report | `/export-report [PATH]` |
-| Desktop | `pcaid-gui` or `pcaid --gui` |
+| Desktop | `pcaid-gui`, `pcaid --gui` or `python3 -m pcaid.gui` |
 | Model status (IT) | `pcaid-model-admin status` |
 
 The terminal interface remains fully functional without the desktop package.

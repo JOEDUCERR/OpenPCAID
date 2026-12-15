@@ -66,6 +66,14 @@ ACCELERATED_VENDORS = ("NVIDIA",)
 # Even when the model sits in GPU memory, the runtime and OS still need RAM.
 MIN_RAM_WITH_GPU_GB = 2.0
 
+# Ollama's llama.cpp CUDA backend reserves a large compute buffer for the
+# multimodal projector even when no image is sent. Measured on 2026-12-16 with
+# Ollama 0.32.14 and Qwen3.5 9B: 4657.81 MiB of extra CUDA compute buffer at
+# startup. The existing tier weights/runtime estimates already overstate the
+# model by roughly 2 GB, so this conservative allowance closes the gap and
+# keeps 9B off ~11 GB cards where it crashed with CUDA out of memory mid-turn.
+GPU_VISION_OVERHEAD_GB = 2.5
+
 GB = 1024 ** 3
 MIB = 1024 ** 2
 
@@ -138,6 +146,7 @@ class ModelSpec:
     download_gb: float
     weights_gb: float = 0.0
     runtime_overhead_gb: float = 0.5
+    gpu_runtime_overhead_gb: float = 0.0
     cpu_min_threads: int = 2
     supports_tools: bool = True
     architecture: dict = field(default_factory=dict)
@@ -337,6 +346,14 @@ def spec_from_ollama(tag: str, details: Optional[dict],
     except (TypeError, ValueError):
         context = 0
 
+    projector = info.get("projector_info")
+    has_vision = bool(isinstance(projector, dict)
+                      and projector.get("clip.has_vision_encoder"))
+    if not has_vision:
+        capabilities = info.get("capabilities")
+        has_vision = bool(isinstance(capabilities, list)
+                          and "vision" in capabilities)
+
     architecture = {
         "family": meta.get("family") or "unknown",
         "kind": "custom tag from Ollama",
@@ -359,6 +376,7 @@ def spec_from_ollama(tag: str, details: Optional[dict],
         download_gb=round(size_gb, 2),
         weights_gb=round(size_gb * 0.95, 2),
         runtime_overhead_gb=0.7,
+        gpu_runtime_overhead_gb=GPU_VISION_OVERHEAD_GB if has_vision else 0.0,
         architecture=architecture,
     )
 
@@ -466,7 +484,7 @@ def estimate_memory(
     used_ctx = min(requested, maximum) if maximum else requested
     clamped = bool(maximum and requested > maximum)
     weights = model.weights_gb or model.download_gb * 0.95
-    overhead = model.runtime_overhead_gb
+    base_overhead = model.runtime_overhead_gb
     kv = _kv_gb(model, used_ctx, settings)
 
     total_ram = cap.total_ram_gb
@@ -476,6 +494,9 @@ def estimate_memory(
         os_reserve = settings.os_reserve_gb
 
     def make(mode: str, reserve: float, available: Optional[float]) -> MemoryEstimate:
+        overhead = base_overhead
+        if mode == "gpu":
+            overhead += model.gpu_runtime_overhead_gb
         required = weights + kv + overhead + reserve
         headroom = None if available is None else available - required
         return MemoryEstimate(
@@ -728,7 +749,8 @@ def main() -> None:
                         help="read a saved profile (JSON) instead of probing this PC")
     parser.add_argument("--no-network", action="store_true",
                         help="skip the internet check when probing")
-    parser.add_argument("--table", action="store_true", help="show every tier's estimate")
+    parser.add_argument("--table", "--explain", dest="table", action="store_true",
+                        help="show every tier's estimate and all selection reasons")
     args = parser.parse_args()
 
     preference = "light" if args.light else "heavy" if args.heavy else "auto"

@@ -58,7 +58,11 @@ explicit `y` from the user. pcaid never elevates itself.
 > PyInstaller built all three frozen applications, the Debian package assembled
 > and was inspected with `dpkg-deb`, `makepkg` built the Arch package, the
 > desktop worked under Qt's offscreen platform, and a disposable Ed25519 catalog
-> completed keygen → build → sign → verify with tampered data rejected. The
+> completed keygen → build → sign → verify with tampered data rejected. Later
+> fixes for context exhaustion, desktop polish and GPU vision/OOM handling
+> bring the suite to **425 tests** (8 thinking-output, 5 context/theme and 7
+> vision/OOM regressions added after Phase 3), validated on Linux with Python
+> 3.12.3. The
 > Debian package was not installed system-wide, and Windows, macOS, real
 > signing/notarization, real desktop interaction and real managed-model
 > downloads are **not** validated. See `docs/PHASE3_VALIDATION.md`.
@@ -264,8 +268,11 @@ profiling; none of them sends data.
 Four tiers of the same Qwen3.5 model family are configured: 0.8B, 2B, 4B and
 9B. The selector estimates weights, KV cache, runtime overhead and OS/GPU
 reserve from the model metadata, then compares that estimate with RAM, free GPU
-memory, CPU threads and free disk. You can override it with `--light`, `--heavy`
-or `--model TAG`; an explicit tier is still preflighted. See section 8.
+memory, CPU threads and free disk. For GPU use, the Qwen3.5 vision tiers also
+include a conservative allowance for Ollama's multimodal-projector reserve, so
+the 9B model is not auto-selected on an ~11 GB card where it can run out of
+GPU memory mid-answer. You can override it with `--light`, `--heavy` or
+`--model TAG`; an explicit tier is still preflighted. See section 8.
 
 ### 4.4 Cached, not deleted
 
@@ -324,14 +331,22 @@ The model has a fixed context window, 8,192 tokens by default. `pcaid` manages
 it so a long conversation does not crash or silently lose the original problem:
 
 - The system prompt (rules + PC facts) is never dropped.
-- The conversation gets 75% of the window; the rest is room for the answer.
-- Oldest **whole turns** are dropped first. A turn includes the user message,
-  any tool calls and results, and the answer.
+- The conversation gets 75% of the window, minus the system prompt and a small
+  reserved summary; the rest is room for the answer.
+- When space is tight, verbose older tool results are compacted to their short
+  human summary, status and warnings/errors, and long older answers are
+  shortened. This happens before any whole turn is dropped, so useful session
+  memory survives much longer. Earlier verbose results inside the current
+  question are compacted the same way, while the freshest check result stays
+  complete so the model reasons over the current measurement.
+- Oldest **whole turns** are dropped only if compaction is still not enough. A
+  turn includes the user message, any tool calls and results, and the answer. A
+  short, bounded summary of dropped turns is kept in the system prompt.
 - If the first turn (your original problem) is dropped, the problem is added to
   the system prompt so it is never lost.
 - A single message too large to fit is refused before it is sent.
-- If one question plus its tool results cannot fit even alone, the question is
-  dropped with a message: ask a narrower question or `/reset`.
+- If one question plus its tool results cannot fit even after compaction, the
+  question is dropped with a message: ask a narrower question or `/reset`.
 
 Token counts are estimates (characters divided by three, deliberately
 pessimistic). They are shown in the status line and in `/info`.
@@ -524,8 +539,17 @@ permission manager, history store and support-bundle code as the terminal.
 - **Settings** shows ordinary preferences and the state of an optional
   administrator report-retention policy.
 
-PySide6 is imported only by `gui.py`. The core package and the terminal work
-without it; `pcaid --gui` prints the install hint and exits if it is missing.
+The window uses a restrained, professional Fusion theme with consistent
+spacing, card-style status panels, a status banner and clearer typography for
+the system, light and dark palettes. Check states use bold words (`RUNNING`,
+`COMPLETE`, `FAILED`, `DECLINED`) as well as colour, so status is accessible
+without relying on colour alone.
+
+To open it, install the optional package (`python -m pip install ".[gui]"` from
+the project folder) and run `pcaid-gui`, `pcaid --gui`, or
+`python3 -m pcaid.gui`. PySide6 is imported only by `gui.py`. The core package
+and the terminal work without it; `pcaid --gui` prints the install hint and
+exits if it is missing.
 
 ### 4.21 Saved history
 
@@ -682,7 +706,9 @@ or a model.
 Or run it directly from the project folder without installing:
 
 ```sh
-python3 -m pcaid "describe the problem"
+python3 -m pcaid "describe the problem"       # Linux / macOS terminal
+py -3 -m pcaid "describe the problem"          # Windows
+python3 -m pcaid.gui                           # desktop, when PySide6 is installed
 ```
 
 ### Common examples
@@ -692,6 +718,7 @@ pcaid                                      # asks for the problem first
 pcaid "my laptop is slow"                  # describe it on the command line
 pcaid-gui                                  # open the desktop application
 pcaid --gui                                # same, from the terminal command
+python3 -m pcaid.gui                       # same, without installing the console script
 pcaid --light "no sound"                   # smallest model
 pcaid --heavy "PC freezes"                 # largest model that fits, may be slow
 pcaid --model qwen3.5:2b "printer offline" # skip the selector
@@ -1068,7 +1095,10 @@ weights + KV cache + runtime overhead + OS/GPU reserve
 - **Weights** come from the tier metadata (quantised model size).
 - **KV cache** grows with the context window and with concurrent sequences.
   `--ctx` changes the estimate; a larger context needs more memory.
-- **Runtime overhead** is a fixed allowance per tier.
+- **Runtime overhead** is a fixed allowance per tier. In GPU mode, multimodal
+  models add a conservative allowance for Ollama's CUDA vision-projector
+  compute reserve, even when no image is sent. Custom tags get this allowance
+  when Ollama's `/api/show` reports a vision projector or `vision` capability.
 - **Reserve** leaves room for the operating system (a fraction of total RAM,
   with a minimum) or for the GPU driver (for a discrete NVIDIA GPU).
 - **Available memory** is free RAM, free VRAM when the driver reports it, or
@@ -1115,6 +1145,15 @@ does not fit.
 - The GPU estimate uses free VRAM (or total VRAM when the driver cannot report
   free memory) plus a GPU reserve.
 - All tiers can be recommended; the 9B is chosen when it fits.
+
+**An 11 GB NVIDIA card with 10.9 GB free, 4 CPU threads and 44 GB free RAM
+(the 2026-12-16 failed run's profile):**
+
+- 4B is estimated at about 7.8 GB on the GPU and is recommended.
+- 9B is about 11.25 GB on the GPU once the vision-projector allowance is
+  included, so it does not fit there and is not auto-selected. It can still be
+  treated as a slow CPU fallback or requested explicitly with `--heavy` /
+  `--model`.
 
 **A weak PC with 2 GB free RAM and 1 thread:**
 
@@ -1176,7 +1215,10 @@ follows four rules:
 
 1. **Setup failures fail cleanly.** If Ollama is missing, no model fits, or the
    download is disabled, the program stops before changing anything and explains
-   what to do.
+   what to do. If the model runs out of memory while loading or answering,
+   pcaid reports the real Ollama error with recovery advice, rolls back the
+   unfinished turn, keeps earlier answers, and does not mislabel it as a
+   GPU/driver fault.
 2. **Check failures become information.** If a check fails, the model receives
    an `Error: ...` result and can try a different check. The chat keeps going.
 3. **Permission failures fail closed.** No answer at a change prompt, an
@@ -1197,7 +1239,8 @@ about.
 | The model is not downloaded and `--no-download` is used | Stops and explains | "not downloaded and downloads are disabled" |
 | The download fails (no space, offline, server error) | Stops; no model is left half-registered; suggests a smaller model or internet | "Could not download ... If the PC is offline, try --light..." |
 | The download finishes but Ollama does not list the model | Stops with an explanation | "finished, but Ollama does not list it" |
-| The model cannot load (not enough memory) | Reports Ollama's message, then cleanup runs | "could not load the model: ..." |
+| The model cannot load (not enough memory) | Reports Ollama's message with recovery advice, logs `model_unavailable`, then cleanup runs | "could not load the model: ...", "The model ran out of memory..." |
+| The model runs out of memory mid-answer (`CUDA error: out of memory`) | Reports the error and recovery advice, rolls back the unfinished turn, keeps earlier answers and the session usable, logs `chat_error` | `[error: ...]`, "The model ran out of memory...", "Try a smaller model..." |
 | No model fits the hardware | Stops before downloading; prints the reason and a fallback ladder | "This PC cannot run any of the local models", plus `--light`, `--model`, free memory/disk advice |
 | Free disk or internet is unknown | Continues with a warning | Warning in the selection output |
 | The model has no tool support | Falls back to plain advice automatically | "does not report tool support, so the chat will only give advice" |
@@ -1216,6 +1259,7 @@ about.
 | You press Ctrl+C while the model is answering | Stops that answer, drops the whole turn, returns to the prompt | "[stopped. That question was dropped...]" |
 | You press Ctrl+C at the prompt | Exits; keeps the cached model; unloads only with `--unload` | Session record removed |
 | The Ollama connection drops mid-answer | Reports the error, drops the turn, keeps the session | "[error: ...]" |
+| The model hits a GPU/driver fault (not OOM) | Reports the error and a GPU-fault hint; OOM messages are excluded from this hint | "This looks like a GPU or driver fault..." |
 | The log folder cannot be written | Disables logging quietly | The chat continues |
 | The state folder cannot be written | Session continues; other pcaid processes cannot see this session | No error |
 | `--unload` is used but another session uses the model | Leaves it loaded | "still in use by another pcaid session" |
@@ -1303,7 +1347,7 @@ The project itself contains:
 
 ```
 pcaid/              the program (core, CLI, optional GUI, history, model tooling)
-tests/              405 tests and a fake Ollama server
+tests/              425 tests and a fake Ollama server
 evals/              28 realistic issues and a real-model runner
 install/            Phase 1 Linux/macOS and Windows source installers
 packaging/          PyInstaller bundles, native package scripts, CI, examples
@@ -1323,17 +1367,21 @@ explanation.md      this file
 python3 -m unittest discover -s tests -v
 ```
 
-This currently runs **405 tests** in about three seconds. They use a fake Ollama
+This currently runs **425 tests** in a few seconds. They use a fake Ollama
 server, canned command output and temporary folders. No Ollama, model, internet
 connection or display is needed. With PySide6 installed, the optional GUI tests
 run under Qt's offscreen platform; without it they are skipped automatically.
 Coverage includes:
 
 - profiler summary wording, parsers, cgroup limits and NVIDIA free VRAM,
-- selector memory estimates, context sizes, outcomes and edge cases,
+- selector memory estimates, context sizes, outcomes, GPU vision-projector
+  overhead, custom vision-tag detection and edge cases,
 - streaming chat, thinking, tool calls, pull, unload, version compatibility,
-  privacy guards,
+  privacy guards, OOM classification/hints, failed-turn rollback and error
+  logging,
 - conversation history, whole-turn trimming, original-problem retention,
+  structured tool-result compaction, older-answer shortening, bounded
+  dropped-turn summaries and in-turn compaction of earlier verbose checks,
 - the tool loop, tool limit, invalid arguments, oversized results, `ask_user`,
 - schema validation, structured sanitization, per-tool output cap, registry
   timeouts, evidence capture, verification hook, error containment,
@@ -1372,8 +1420,8 @@ Coverage includes:
   forbidden installation, platform/resource preflight and artifact hash checks,
 - desktop pages, report rendering, history opening, date filters, administrator
   retention display, install blocking, GGUF byte progress, cooperative
-  cancellation, safe default ask/approval dialogs and optional dependency
-  fallback.
+  cancellation, safe default ask/approval dialogs, optional dependency fallback,
+  thinking-channel hiding and system/light/dark theme stylesheet coverage.
 
 One test runs a real disk check on the machine running the tests; everything
 else is fake or canned. Real hardware validation is tracked in
