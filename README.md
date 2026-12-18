@@ -20,6 +20,8 @@ small connection/DNS tests in the `check_network` tool; no data is sent. Managed
 model distribution only contacts the approved Ollama registry or an
 administrator-provided HTTPS artifact.
 
+![cli image](pcaid-cli.png)
+
 > Status: Phase 3 complete (2026-12-08), with post-Phase-3 fixes for context
 > exhaustion, desktop polish, GPU vision-projector preflight, out-of-memory
 > recovery and Linux desktop startup preflight. Phase 3 validation ran on Arch
